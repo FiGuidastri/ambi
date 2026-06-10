@@ -52,8 +52,8 @@ natural via Claude Cowork. Reaproveita a camada `erp/` já validada.
   `ambi-tunel`, ssh nativo, usuário dedicado `ambitunel` no VPS, chave restrita).
   Validado ponta a ponta pela URL pública: /health 200, /mcp 401 sem token,
   initialize MCP 200 com bearer. Runbook de falhas no doc.
-  **Resta:** conectar o Claude Cowork (conector custom apontando para
-  `https://mcp.grupoamb.app.br/mcp` + header Authorization).
+  **Conector Claude Cowork vinculado** (rota secreta sem auth — limitação OAuth
+  do conector; ver runbook). 5 tools descobertas. **FASE 1 ENTREGUE.**
 
 ---
 

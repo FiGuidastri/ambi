@@ -44,11 +44,12 @@ VPS Hostgator (grupoamb.app.br)
 - [x] Conexão MySQL validada de ponta a ponta (TCP + login + leitura)
 - [x] Schema da camada gold mapeado (22 tabelas, modelo dimensional)
 - [x] Camada erp/ (repositório base) — consultas parametrizadas validadas, smoke test passando
+- [x] MCP server (5 tools ERP, porta 8011, serviço NSSM `ambi-mcp-server`, bearer obrigatório)
+- [x] Acesso externo: túnel reverso SSH p/ VPS + `mcp.grupoamb.app.br` (serviço `ambi-tunel`; ver docs/acesso-externo.md)
+- [x] IP fixo da VM — não é mais necessário (túnel é outbound)
+- [x] Conector Claude Cowork vinculado (5 tools descobertas)
 - [ ] Pipeline de ingestão
-- [ ] MCP server (tools)
 - [ ] Agentes e-mail / arquivos / WhatsApp
-- [ ] Túnel externo para o MCP (cloudflared)
-- [ ] IP fixo da VM resolvido (risco: IP pode ser dinâmico)
 
 ## Schema da camada gold (MySQL)
 
