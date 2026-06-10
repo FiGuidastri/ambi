@@ -40,11 +40,11 @@ natural via Claude Cowork. Reaproveita a camada `erp/` já validada.
   `resumo_faturamento`, `buscar_cliente`, `buscar_vendedor`. Validado: health 200
   sem token, /mcp 401 sem token, handshake `initialize` 200 com token.
 
-- 🔄 **1.3 Registrar mcp-server como serviço NSSM**
-  Script `mcp-server/instalar_servico.ps1` pronto (espelha o `ambi-chromadb`:
+- ✅ **1.3 Registrar mcp-server como serviço NSSM**
+  Instalado via `mcp-server/instalar_servico.ps1` (espelha o `ambi-chromadb`:
   auto-start, log rotativo `logs/mcp-server.log` 10 MB, `AppDirectory` =
-  `C:\ambi\mcp-server`). **Falta executar como Administrador** (sessão atual não
-  elevada). *Pronto quando:* `Get-Service ambi-mcp-server` ativo e reinicia limpo.
+  `C:\ambi\mcp-server`). Validado: `ambi-mcp-server` Running, StartType Auto,
+  `/health` 200.
 
 - ⬜ **1.4 Túnel externo (cloudflared)**
   Expor o MCP server ao Claude Cowork. O tunnel é outbound → **elimina a
