@@ -25,6 +25,10 @@ chromadb/data/
 # Instaladores baixados
 *.msi
 
+# Chaves SSH do tunel (privada NUNCA versionar)
+tunel/*_ed25519
+tunel/known_hosts
+
 # Logs
 logs/
 *.log
