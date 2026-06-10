@@ -1,0 +1,103 @@
+# Acesso externo ao MCP server (item 1.4)
+
+> Decisão de arquitetura sobre como expor o MCP server ao Claude Cowork.
+> Registra a escolha atual, a questão de custo e os planos de migração.
+
+## Objetivo
+
+Expor o MCP server (`localhost:8011`, na VM) ao **Claude Cowork** (nuvem) por
+uma **URL HTTPS estável e autenticada**, sem abrir portas de entrada na VM e sem
+depender de IP fixo da VM.
+
+## Decisão atual: Plano C — túnel reverso SSH para o VPS próprio
+
+> O Tailscale foi DESCARTADO em 2026-06-10: a rede corporativa bloqueia
+> `*.tailscale.com` por DPI (TCP conecta, handshake TLS é resetado pelo SNI).
+> Sem alcançar `controlplane.tailscale.com`, o Tailscale não opera. Detalhes na
+> seção "Histórico".
+
+- A VM abre túnel SSH **reverso outbound** para o VPS HostGator
+  (`grupoamb.app.br` = 162.240.96.161, SSH na porta **22022** — confirmado
+  alcançável da VM em 2026-06-10).
+- No VPS, um proxy (Apache/cPanel ou Caddy) serve `mcp.grupoamb.app.br` em
+  HTTPS (Let's Encrypt) e repassa para a ponta local do túnel.
+- **DNS:** apenas ADICIONA o subdomínio `mcp.grupoamb.app.br → 162.240.96.161`
+  no DNS atual (aditivo, sem migração, risco baixíssimo).
+- Proteção de aplicação: o `MCP_BEARER_TOKEN` continua obrigatório no `/mcp`.
+- Por que escapa do bloqueio DPI: o destino é o PRÓPRIO servidor da empresa,
+  não um domínio de provedor de VPN reconhecido pelo firewall.
+
+## Plano A (descartado) — Tailscale Funnel
+
+Mantido como referência caso a rede mude (ex.: liberação no firewall).
+
+## Questão de custo do Tailscale (se voltar a ser viável)
+
+- **Plano Personal (grátis)** cobre tecnicamente: até 100 dispositivos, 3
+  usuários, Funnel incluído, HTTPS grátis, até 3 portas. **Não há risco de corte
+  técnico** — tecnicamente roda de graça por tempo indeterminado.
+- **O gatilho de pagamento é o uso COMERCIAL, não um limite.** O plano Personal
+  é destinado a uso individual/não-comercial. Como o AMBI é um sistema de
+  **produção de empresa** (Grupo AMB), o caminho licenciado é um plano de
+  negócio: **Starter ≈ US$ 6/usuário/mês**, podendo começar com **1 assento
+  (~US$ 6/mês)**.
+- **Plano de ação:** começar no grátis para montar e validar; **orçar ~US$ 6/mês**
+  para regularizar a licença quando virar operação séria.
+- **Reavaliar quando:** precisar de mais usuários/ACLs, houver exigência de
+  compliance/contrato, ou se a URL `ts.net` (sem marca própria) incomodar.
+
+## Plano B — migração futura para Cloudflare (named tunnel)
+
+Caso se queira sair do Tailscale (URL com marca própria, evitar a questão de
+licença comercial, etc.):
+
+- **Cloudflare-2 (recomendada se for pra Cloudflare):** registrar um **domínio
+  separado** só para a infra (~US$ 10–15/ano) e colocá-lo no Cloudflare. **Risco
+  ZERO ao `grupoamb.app.br`.** URL tipo `mcp.ambi-infra.com`.
+- **Cloudflare-1 (NÃO recomendada):** migrar os *nameservers* do
+  `grupoamb.app.br` para o Cloudflare. **RISCO REAL:** é preciso replicar todos
+  os registros **antes** de virar os NS e marcar os serviços não-web como
+  **DNS-only (nuvem cinza)**, senão quebram:
+  - **MySQL `grupoamb.app.br:3306`** (usado pelo `erp/`) — se ficar *proxied*,
+    **QUEBRA** (Cloudflare grátis não faz proxy de TCP arbitrário).
+  - **E-mail** (registro MX, A do mailserver, TXT de SPF/DKIM/DMARC) — se
+    *proxied*, **QUEBRA**.
+  - Há janela de propagação ao trocar os nameservers.
+- Em ambas, o `cloudflared` roda como serviço NSSM, é outbound e não abre
+  firewall.
+
+## Detalhes do Plano C (escolhido)
+
+- Túnel: `autossh -R` da VM até `grupoamb.app.br:22022` (outbound; sobrevive a
+  IP dinâmico da VM). Registrar como serviço NSSM `ambi-tunel`.
+- Autenticação do túnel: chave SSH dedicada, restrita no `authorized_keys` do
+  VPS (sem shell, só port-forward).
+- Proxy no VPS: depende de o VPS ser cPanel/WHM (usar Apache/ProxyPass) ou root
+  puro (Caddy). As portas 80/443 do VPS já respondem (site no ar).
+- **Custo:** zero adicional. URL na própria marca (`mcp.grupoamb.app.br`).
+- **Contra:** mais peças para manter (túnel + proxy + certificado).
+- **Divisão de execução:** o lado VM é executado pelo Claude Code; o lado VPS é
+  executado pelo desenvolvedor (credenciais do VPS não passam pelo assistente).
+
+## Invariantes (valem em qualquer opção)
+
+- O `MCP_BEARER_TOKEN` **sempre** protege o `/mcp` (no `.env`, fora do git).
+- O túnel é **sempre outbound** — sem abrir porta de entrada na VM, sem depender
+  de IP fixo da VM.
+- Trocar de abordagem **não altera o servidor** (`servidor.py`); muda só a camada
+  de exposição. O custo de migrar entre Tailscale / Cloudflare / VPS é baixo.
+
+## Histórico
+
+- 2026-06-10 — Escolhido Tailscale Funnel (grátis) para subir rápido sem mexer em
+  DNS. Cloudflare descartado no curto prazo por receio de impacto no
+  `grupoamb.app.br` (VPS de produção com MySQL e e-mail). Custo comercial do
+  Tailscale e rota de migração para Cloudflare registrados aqui.
+- 2026-06-10 (mais tarde) — **Tailscale descartado**: diagnóstico mostrou que a
+  rede corporativa derruba o handshake TLS para `*.tailscale.com` (DPI por SNI;
+  TCP 443 conecta, TLS é resetado — `microsoft.com`/`example.com` OK no mesmo
+  teste). MSI 1.98.4 chegou a ser baixado (`C:\ambi\tailscale-setup-*.msi`),
+  não instalado. **Escolhido o Plano C** (túnel reverso SSH → VPS próprio):
+  SSH do VPS confirmado na porta **22022** (banner ED25519), alcançável da VM;
+  saída SSH da rede corporativa funciona (github/gitlab:22 abrem). Cloudflare
+  segue como plano B; teste de DPI contra Cloudflare foi inconclusivo.

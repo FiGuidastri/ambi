@@ -22,6 +22,9 @@ chromadb/data/
 *.sqlite
 *.db
 
+# Instaladores baixados
+*.msi
+
 # Logs
 logs/
 *.log

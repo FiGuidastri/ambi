@@ -46,10 +46,14 @@ natural via Claude Cowork. Reaproveita a camada `erp/` já validada.
   `C:\ambi\mcp-server`). Validado: `ambi-mcp-server` Running, StartType Auto,
   `/health` 200.
 
-- ⬜ **1.4 Túnel externo (cloudflared)**
-  Expor o MCP server ao Claude Cowork. O tunnel é outbound → **elimina a
-  dependência de IP fixo** (risco em aberto no CLAUDE.md). Hostname estável.
-  *Pronto quando:* Claude Cowork alcança o MCP autenticado pela internet.
+- 🔄 **1.4 Túnel externo — reverso SSH p/ VPS próprio** (ver [docs/acesso-externo.md](docs/acesso-externo.md))
+  Tailscale DESCARTADO (rede corporativa bloqueia `*.tailscale.com` por DPI).
+  Plano C: `autossh -R` da VM → VPS HostGator (`grupoamb.app.br:22022`,
+  alcançável ✓) + proxy no VPS servindo `mcp.grupoamb.app.br` (Let's Encrypt) +
+  DNS aditivo do subdomínio. Lado VM = Claude Code; lado VPS = desenvolvedor.
+  Pendências: confirmar root vs cPanel no VPS; chave SSH dedicada; serviço NSSM
+  `ambi-tunel`. *Pronto quando:* Claude Cowork alcança o MCP autenticado por
+  URL HTTPS estável.
 
 ---
 
