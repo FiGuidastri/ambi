@@ -26,11 +26,11 @@
 Objetivo: primeiro fluxo ponta-a-ponta — diretor consulta o ERP em linguagem
 natural via Claude Cowork. Reaproveita a camada `erp/` já validada.
 
-- ⬜ **1.1 Especializar tools de consulta no `erp/`**
-  Construir sobre as consultas base: `cotacoes_abertas`, `pedidos_periodo`,
-  `resumo_faturamento`, agregações (total por vendedor/cliente/período/segmento).
-  *Pronto quando:* funções tipadas + cobertas no smoke test, SQL parametrizado,
-  respeitando o filtro `GRUPO_NEGOCIO` (e a assimetria de taxonomia documentada).
+- ✅ **1.1 Especializar tools de consulta no `erp/`**
+  `cotacoes_abertas` (situacao=ABERTO, ordenada por temperatura), `pedidos_periodo`
+  (wrapper, com `apenas_pendentes`), `resumo_faturamento` (agrega por
+  vendedor/cliente/segmento/mês via whitelist de GROUP BY). SQL parametrizado,
+  filtro `GRUPO_NEGOCIO` respeitado, cobertas no smoke test, validadas no banco.
 
 - ⬜ **1.2 Esqueleto do MCP server**
   FastAPI na porta 8011 importando o pacote `erp`. `GET /health` →

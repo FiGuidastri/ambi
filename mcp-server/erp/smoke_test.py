@@ -1,16 +1,20 @@
-"""Smoke test do repositório ERP — valida conexão e cada consulta base.
+"""Smoke test do repositório ERP — valida conexão, consultas base e tools.
 
 Execute a partir da pasta mcp-server:
     & C:\\ambi\\mcp-server\\.venv\\Scripts\\python.exe -m erp.smoke_test
 """
 
 import logging
+from datetime import date
 
 from erp import (
     buscar_cliente_por_nome,
+    cotacoes_abertas,
     listar_cotacoes,
     listar_faturamento,
     listar_pedidos,
+    pedidos_periodo,
+    resumo_faturamento,
     testar_conexao,
 )
 
@@ -41,6 +45,23 @@ def main() -> None:
     print("\n5. Busca de cliente (termo 'a'):")
     for cli in buscar_cliente_por_nome("a", limite=3):
         print(f"   sk={cli['sk_cliente']} | {cli['nome_cliente']} | {cli['uf']}")
+
+    print("\n6. Cotações abertas (top 3 por temperatura):")
+    for c in cotacoes_abertas(limite=3):
+        print(f"   #{c['sk_cotacao']} | {c['temperatura']} | "
+              f"{c['nome_cliente']} | R$ {c['vlr_total_cotacao']}")
+
+    print("\n7. Pedidos pendentes em 2026 (top 3):")
+    for p in pedidos_periodo(date(2026, 1, 1), date(2026, 12, 31),
+                             apenas_pendentes=True, limite=3):
+        print(f"   #{p['sk_pedido']} | {p['status_pedido']} | "
+              f"{p['nome_cliente']} | pend R$ {p['vlr_total_pendente']}")
+
+    print("\n8. Resumo de faturamento 2026 por vendedor (top 3):")
+    for r in resumo_faturamento(date(2026, 1, 1), date(2026, 12, 31),
+                                agrupar_por="vendedor", limite=3):
+        print(f"   {r['grupo']} | {r['qtd_notas']} notas | "
+              f"R$ {r['total_faturado']}")
 
     print("\nSmoke test concluído com sucesso.")
 

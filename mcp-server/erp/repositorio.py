@@ -275,3 +275,156 @@ def buscar_vendedor_por_nome(termo: str, limite: int = 20) -> list[dict]:
     with obter_cursor() as cursor:
         cursor.execute(sql, [f"%{termo}%", limite])
         return cursor.fetchall()
+
+
+# ---------------------------------------------------------------------------
+# Tools especializadas (construídas sobre as consultas base acima).
+# São estas que o MCP server expõe como tools nomeadas ao Claude Cowork.
+# ---------------------------------------------------------------------------
+
+def cotacoes_abertas(
+    sk_vendedor: Optional[int] = None,
+    temperatura: Optional[str] = None,
+    limite: int = LIMITE_PADRAO,
+) -> list[dict]:
+    """Cotações em aberto (situacao = 'ABERTO'), priorizadas por temperatura.
+
+    'Aberta' = aguardando fechamento. Ordena QUENTE > MORNO > FRIO > NULO e,
+    dentro de cada nível, da mais recente para a mais antiga — para o diretor
+    ver primeiro o que está quente e pendente. Respeita o escopo GRUPO_NEGOCIO
+    via fato_cotacoes.negocio (coluna comercial própria da fato).
+    """
+    clausulas: list[str] = ["f.situacao = %s"]
+    params: list[Any] = ["ABERTO"]
+
+    if sk_vendedor is not None:
+        clausulas.append("f.sk_vendedor = %s")
+        params.append(sk_vendedor)
+    if temperatura is not None:
+        clausulas.append("f.temperatura = %s")
+        params.append(temperatura)
+    if GRUPO_NEGOCIO:
+        clausulas.append("f.negocio = %s")
+        params.append(GRUPO_NEGOCIO)
+
+    params.append(limite)
+
+    sql = f"""
+        SELECT
+            f.sk_cotacao,
+            f.data_inclusao,
+            f.temperatura,
+            f.negocio,
+            f.segmento,
+            c.nome_cliente,
+            v.nome_vendedor,
+            p.descricao            AS produto,
+            f.qtd_cotacao,
+            f.vlr_total_cotacao,
+            f.vlr_mc_total,
+            f.cidade,
+            f.uf
+        FROM fato_cotacoes f
+        LEFT JOIN dim_clientes   c ON c.sk_cliente  = f.sk_cliente
+        LEFT JOIN dim_vendedores v ON v.sk_vendedor = f.sk_vendedor
+        LEFT JOIN dim_produtos   p ON p.sk_produto  = f.sk_produto
+        WHERE {' AND '.join(clausulas)}
+        ORDER BY FIELD(f.temperatura, 'QUENTE', 'MORNO', 'FRIO', 'NULO'),
+                 f.data_inclusao DESC
+        LIMIT %s
+    """
+    with obter_cursor() as cursor:
+        cursor.execute(sql, params)
+        return cursor.fetchall()
+
+
+def pedidos_periodo(
+    data_inicio: date,
+    data_fim: date,
+    apenas_pendentes: bool = False,
+    sk_vendedor: Optional[int] = None,
+    limite: int = LIMITE_PADRAO,
+) -> list[dict]:
+    """Pedidos emitidos num período (data_emissao). Wrapper sobre listar_pedidos.
+
+    O período é obrigatório (é o propósito da tool). `apenas_pendentes=True`
+    filtra status_pedido = 'PENDENTE' — útil para "o que ainda não foi
+    atendido". Herda o escopo GRUPO_NEGOCIO de listar_pedidos.
+    """
+    return listar_pedidos(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        sk_vendedor=sk_vendedor,
+        status="PENDENTE" if apenas_pendentes else None,
+        limite=limite,
+    )
+
+
+# Whitelist de agrupamentos do resumo de faturamento. As expressões são
+# literais fixas (NUNCA input do usuário) — só a CHAVE é validada contra este
+# dict, então não há risco de injeção ao montar o GROUP BY dinamicamente.
+# DATE_FORMAT usa %% porque a query é parametrizada (pymysql escapa % literal).
+_GRUPOS_FATURAMENTO: dict[str, tuple[str, str]] = {
+    "vendedor": ("v.nome_vendedor",
+                 "LEFT JOIN dim_vendedores v ON v.sk_vendedor = f.sk_vendedor"),
+    "cliente": ("c.nome_cliente",
+                "LEFT JOIN dim_clientes c ON c.sk_cliente = f.sk_cliente"),
+    "segmento": ("c.segmento",
+                 "LEFT JOIN dim_clientes c ON c.sk_cliente = f.sk_cliente"),
+    "mes": ("DATE_FORMAT(f.data_faturamento, '%%Y-%%m')", ""),
+}
+
+
+def resumo_faturamento(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: str = "vendedor",
+    limite: int = LIMITE_PADRAO,
+) -> list[dict]:
+    """Faturamento agregado num período, somando vlr_faturado por dimensão.
+
+    `agrupar_por`: 'vendedor' | 'cliente' | 'segmento' | 'mes'. Devolve, por
+    grupo, qtd de notas, total faturado e total bruto, ordenado do maior total
+    para o menor. Respeita GRUPO_NEGOCIO via dim_produtos.grupo_negocio (a fato
+    de faturamento não tem coluna `negocio` própria — ver nota do módulo).
+    """
+    if agrupar_por not in _GRUPOS_FATURAMENTO:
+        raise ValueError(
+            f"agrupar_por inválido: {agrupar_por!r}. "
+            f"Opções: {sorted(_GRUPOS_FATURAMENTO)}"
+        )
+    col_grupo, join_grupo = _GRUPOS_FATURAMENTO[agrupar_por]
+
+    joins: list[str] = []
+    if join_grupo:
+        joins.append(join_grupo)
+
+    clausulas = ["f.data_faturamento >= %s", "f.data_faturamento <= %s"]
+    params: list[Any] = [data_inicio, data_fim]
+
+    if GRUPO_NEGOCIO:
+        join_produto = "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"
+        if join_produto not in joins:
+            joins.append(join_produto)
+        clausulas.append("p.grupo_negocio = %s")
+        params.append(GRUPO_NEGOCIO)
+
+    params.append(limite)
+    joins_sql = "\n        ".join(joins)
+
+    sql = f"""
+        SELECT
+            {col_grupo}                  AS grupo,
+            COUNT(*)                     AS qtd_notas,
+            ROUND(SUM(f.vlr_faturado), 2) AS total_faturado,
+            ROUND(SUM(f.vlr_bruto), 2)    AS total_bruto
+        FROM fato_faturamento f
+        {joins_sql}
+        WHERE {' AND '.join(clausulas)}
+        GROUP BY grupo
+        ORDER BY total_faturado DESC
+        LIMIT %s
+    """
+    with obter_cursor() as cursor:
+        cursor.execute(sql, params)
+        return cursor.fetchall()
