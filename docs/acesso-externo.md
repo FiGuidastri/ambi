@@ -88,6 +88,7 @@ licença comercial, etc.):
 | "bad permissions" da chave no log do túnel | Serviço roda como SYSTEM: o OpenSSH exige dono SYSTEM/Administrators e ACL só com SYSTEM/Administrators | `takeown /F <chave> /A` + `icacls /inheritance:r`, ACEs só SYSTEM:(R) e Administrators:(R) |
 | "Connection reset" na 22022 em loop | Proteção anti-força-bruta do VPS após falhas repetidas de auth (loop do NSSM com chave quebrada) | Corrigir a causa da falha de auth; bloqueio expira sozinho. Se urgente: `whmapi1 flush_cphulk_login_history_for_ips ips-0=<IP>` (cPHulk pode não ser a origem — verificar). Whitelist do IP da empresa foi avaliada e adiada (trade-off registrado em conversa: desabilita rate-limit para toda a rede interna) |
 | Renovação AutoSSL do subdomínio falhar no futuro | Proxy interceptando `/.well-known` | Já prevenido: `ProxyPass /.well-known !` no proxy.conf |
+| Conector do Claude: "Não foi possível registrar no serviço de login" | O conector customizado do Claude só suporta OAuth ou sem-auth — não tem campo de header Bearer; ao receber 401 ele tenta registro OAuth, que o servidor não oferece | Rota secreta no proxy: `<Location /c/SEGREDO/>` com `RequestHeader set Authorization` injetando o bearer; o conector usa a URL secreta sem auth. O segredo fica na URL (logs do Apache local) — trade-off aceito. Melhoria futura: OAuth nativo no MCP server |
 
 ## Componentes implantados (2026-06-10)
 
@@ -99,6 +100,9 @@ licença comercial, etc.):
   porta 22022, keepalive 30s, restart 5s), chave em `C:\ambi\tunel\` (dono
   Administrators, ACL SYSTEM/Administrators).
 - Validado ponta a ponta: /health 200, /mcp 401 sem token, initialize 200 com token.
+- Conector Claude Cowork: URL secreta `https://mcp.grupoamb.app.br/c/<segredo>/mcp`
+  (sem auth no conector; Apache injeta o bearer). Segredo e token: no proxy.conf
+  do VPS e no .env do mcp-server — não versionados.
 
 ## Invariantes (valem em qualquer opção)
 
