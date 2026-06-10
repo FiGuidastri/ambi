@@ -32,12 +32,13 @@ natural via Claude Cowork. Reaproveita a camada `erp/` já validada.
   vendedor/cliente/segmento/mês via whitelist de GROUP BY). SQL parametrizado,
   filtro `GRUPO_NEGOCIO` respeitado, cobertas no smoke test, validadas no banco.
 
-- ⬜ **1.2 Esqueleto do MCP server**
-  FastAPI na porta 8011 importando o pacote `erp`. `GET /health` →
-  `{"status":"ok","service":"mcp-server"}`. **Bearer token obrigatório no boot**
-  (falhar se `MCP_BEARER_TOKEN` vazio — resolve o risco de segurança em aberto).
-  Registrar as tools 1.1 como tools MCP.
-  *Pronto quando:* server sobe, `/health` responde, uma tool retorna dado real.
+- ✅ **1.2 Esqueleto do MCP server** (`mcp-server/servidor.py`)
+  FastMCP transport streamable-http na porta 8011, importando `erp`. `GET /health`
+  (sem auth) → `{"status":"ok","service":"mcp-server"}`. **Bearer obrigatório no
+  boot** (RuntimeError se `MCP_BEARER_TOKEN` vazio); middleware exige o token em
+  `/mcp`. 5 tools registradas: `cotacoes_abertas`, `pedidos_periodo`,
+  `resumo_faturamento`, `buscar_cliente`, `buscar_vendedor`. Validado: health 200
+  sem token, /mcp 401 sem token, handshake `initialize` 200 com token.
 
 - ⬜ **1.3 Registrar mcp-server como serviço NSSM**
   Padrão do `ambi-chromadb`: auto-start, log rotativo em `logs/mcp-server.log`,
