@@ -1,0 +1,16 @@
+# Dependências do mcp-server (camada erp + servidor MCP).
+# Versões fixadas conforme o venv validado (py -3.11). Reinstalar com:
+#   & C:\ambi\mcp-server\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# Acesso à camada gold ERP (MySQL Hostgator) — usado por erp/
+PyMySQL==1.2.0
+python-dotenv==1.2.2
+
+# Servidor MCP (FastAPI + MCP SDK) — porta 8011
+fastapi==0.136.3
+uvicorn[standard]==0.49.0
+mcp==1.27.2
+
+# Integrações locais (ChromaDB porta 8012, Ollama bge-m3 / llama3.1:8b)
+chromadb==1.5.9
+ollama==0.6.2

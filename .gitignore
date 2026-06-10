@@ -1,0 +1,31 @@
+# Segredos — NUNCA versionar
+.env
+*.env
+!.env.exemplo
+
+# Ambientes virtuais Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Node
+node_modules/
+npm-debug.log*
+
+# Sessão Baileys (credenciais de WhatsApp)
+sessions/
+auth_info*/
+
+# Dados locais
+chromadb/data/
+*.sqlite
+*.db
+
+# Logs
+logs/
+*.log
+
+# IDE
+.vscode/
+.idea/
