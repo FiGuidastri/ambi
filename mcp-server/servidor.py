@@ -28,6 +28,7 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parent / ".env")
 
 from mcp.server.fastmcp import FastMCP  # noqa: E402  (após load_dotenv proposital)
+from mcp.server.transport_security import TransportSecuritySettings  # noqa: E402
 from starlette.middleware.base import BaseHTTPMiddleware  # noqa: E402
 from starlette.requests import Request  # noqa: E402
 from starlette.responses import JSONResponse, Response  # noqa: E402
@@ -49,11 +50,29 @@ if not TOKEN:
     )
 PORTA = int(os.environ.get("MCP_PORT", "8011"))
 
+# Host público pelo qual o MCP é acessado (via proxy do VPS). A proteção
+# anti-DNS-rebinding do SDK valida o header Host; sem listar o host público
+# aqui, requisições vindas do proxy levam 421 "Invalid Host header".
+HOST_PUBLICO = os.environ.get("MCP_HOST_PUBLICO", "").strip()
+
 # Limite padrão de linhas por tool (menor que o do repositório, para respostas
 # enxutas ao modelo). O chamador pode aumentar via parâmetro `limite`.
 LIMITE_TOOL = 50
 
-mcp = FastMCP("ambi-mcp")
+_hosts_permitidos = [f"localhost:{PORTA}", f"127.0.0.1:{PORTA}"]
+_origens_permitidas = [f"http://localhost:{PORTA}", f"http://127.0.0.1:{PORTA}"]
+if HOST_PUBLICO:
+    _hosts_permitidos.append(HOST_PUBLICO)
+    _origens_permitidas.append(f"https://{HOST_PUBLICO}")
+
+mcp = FastMCP(
+    "ambi-mcp",
+    transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=_hosts_permitidos,
+        allowed_origins=_origens_permitidas,
+    ),
+)
 
 
 # --- Serialização ------------------------------------------------------------

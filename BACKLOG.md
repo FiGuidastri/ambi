@@ -46,14 +46,14 @@ natural via Claude Cowork. Reaproveita a camada `erp/` já validada.
   `C:\ambi\mcp-server`). Validado: `ambi-mcp-server` Running, StartType Auto,
   `/health` 200.
 
-- 🔄 **1.4 Túnel externo — reverso SSH p/ VPS próprio** (ver [docs/acesso-externo.md](docs/acesso-externo.md))
-  Tailscale DESCARTADO (rede corporativa bloqueia `*.tailscale.com` por DPI).
-  Plano C: `autossh -R` da VM → VPS HostGator (`grupoamb.app.br:22022`,
-  alcançável ✓) + proxy no VPS servindo `mcp.grupoamb.app.br` (Let's Encrypt) +
-  DNS aditivo do subdomínio. Lado VM = Claude Code; lado VPS = desenvolvedor.
-  Pendências: confirmar root vs cPanel no VPS; chave SSH dedicada; serviço NSSM
-  `ambi-tunel`. *Pronto quando:* Claude Cowork alcança o MCP autenticado por
-  URL HTTPS estável.
+- ✅ **1.4 Túnel externo — reverso SSH p/ VPS próprio** (ver [docs/acesso-externo.md](docs/acesso-externo.md))
+  (Tailscale descartado: DPI corporativo.) Implantado: subdomínio
+  `mcp.grupoamb.app.br` (AutoSSL) + ProxyPass → túnel reverso (serviço NSSM
+  `ambi-tunel`, ssh nativo, usuário dedicado `ambitunel` no VPS, chave restrita).
+  Validado ponta a ponta pela URL pública: /health 200, /mcp 401 sem token,
+  initialize MCP 200 com bearer. Runbook de falhas no doc.
+  **Resta:** conectar o Claude Cowork (conector custom apontando para
+  `https://mcp.grupoamb.app.br/mcp` + header Authorization).
 
 ---
 

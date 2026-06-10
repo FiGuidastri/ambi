@@ -42,7 +42,9 @@ $argumentos = @(
     "-o", "ServerAliveCountMax=3",
     "-o", "StrictHostKeyChecking=accept-new",
     "-o", "UserKnownHostsFile=$kh",
-    "-R", "127.0.0.1:${PortaRemota}:localhost:${PortaLocal}",
+    # destino IPv4 explicito: "localhost" no ssh.exe do Windows pode resolver
+    # para ::1 (IPv6), onde o uvicorn (0.0.0.0, so IPv4) nao escuta -> 502
+    "-R", "127.0.0.1:${PortaRemota}:127.0.0.1:${PortaLocal}",
     "$Usuario@$Host_"
 ) -join " "
 

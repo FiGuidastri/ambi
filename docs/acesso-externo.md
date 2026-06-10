@@ -79,6 +79,27 @@ licença comercial, etc.):
 - **Divisão de execução:** o lado VM é executado pelo Claude Code; o lado VPS é
   executado pelo desenvolvedor (credenciais do VPS não passam pelo assistente).
 
+## Runbook — problemas já vistos e suas correções
+
+| Sintoma | Causa | Correção |
+|---------|-------|----------|
+| 502 Proxy Error no Apache | ssh.exe do Windows resolvia `localhost` para `::1` (IPv6); uvicorn escuta só IPv4 | Destino do `-R` explícito: `127.0.0.1:8011` (já corrigido no instalar_tunel.ps1) |
+| 421 "Invalid Host header" no /mcp | Proteção anti-DNS-rebinding do SDK MCP não conhecia o host público | `MCP_HOST_PUBLICO` no .env + `transport_security` no servidor.py |
+| "bad permissions" da chave no log do túnel | Serviço roda como SYSTEM: o OpenSSH exige dono SYSTEM/Administrators e ACL só com SYSTEM/Administrators | `takeown /F <chave> /A` + `icacls /inheritance:r`, ACEs só SYSTEM:(R) e Administrators:(R) |
+| "Connection reset" na 22022 em loop | Proteção anti-força-bruta do VPS após falhas repetidas de auth (loop do NSSM com chave quebrada) | Corrigir a causa da falha de auth; bloqueio expira sozinho. Se urgente: `whmapi1 flush_cphulk_login_history_for_ips ips-0=<IP>` (cPHulk pode não ser a origem — verificar). Whitelist do IP da empresa foi avaliada e adiada (trade-off registrado em conversa: desabilita rate-limit para toda a rede interna) |
+| Renovação AutoSSL do subdomínio falhar no futuro | Proxy interceptando `/.well-known` | Já prevenido: `ProxyPass /.well-known !` no proxy.conf |
+
+## Componentes implantados (2026-06-10)
+
+- VPS: subdomínio `mcp.grupoamb.app.br` (cPanel, AutoSSL/Let's Encrypt), include
+  `/etc/apache2/conf.d/userdata/{ssl,std}/2_4/wwgrup/mcp.grupoamb.app.br/proxy.conf`
+  (ProxyPass → 127.0.0.1:18011, flushpackets=on), usuário `ambitunel`
+  (nologin, chave `restrict,port-forwarding`).
+- VM: serviço NSSM `ambi-tunel` (ssh.exe nativo, `-R 127.0.0.1:18011:127.0.0.1:8011`,
+  porta 22022, keepalive 30s, restart 5s), chave em `C:\ambi\tunel\` (dono
+  Administrators, ACL SYSTEM/Administrators).
+- Validado ponta a ponta: /health 200, /mcp 401 sem token, initialize 200 com token.
+
 ## Invariantes (valem em qualquer opção)
 
 - O `MCP_BEARER_TOKEN` **sempre** protege o `/mcp` (no `.env`, fora do git).
