@@ -59,6 +59,19 @@ HOST_PUBLICO = os.environ.get("MCP_HOST_PUBLICO", "").strip()
 # enxutas ao modelo). O chamador pode aumentar via parâmetro `limite`.
 LIMITE_TOOL = 50
 
+# Teto rígido de linhas por chamada. `limite` vem de input não confiável (o
+# modelo); sem teto, um valor enorme permitiria exfiltrar toda a base ou estourar
+# memória numa única chamada.
+LIMITE_MAX = 500
+
+
+def _capar(limite: int) -> int:
+    """Restringe o limite a [1, LIMITE_MAX]; cai no padrão se vier inválido."""
+    try:
+        return max(1, min(int(limite), LIMITE_MAX))
+    except (TypeError, ValueError):
+        return LIMITE_TOOL
+
 _hosts_permitidos = [f"localhost:{PORTA}", f"127.0.0.1:{PORTA}"]
 _origens_permitidas = [f"http://localhost:{PORTA}", f"http://127.0.0.1:{PORTA}"]
 if HOST_PUBLICO:
@@ -127,7 +140,7 @@ def cotacoes_abertas(
     `temperatura` filtra um nível ('QUENTE'|'MORNO'|'FRIO'|'NULO'). `sk_vendedor`
     filtra um vendedor — resolva o nome antes com a tool buscar_vendedor.
     """
-    linhas = erp.cotacoes_abertas(sk_vendedor=sk_vendedor, temperatura=temperatura, limite=limite)
+    linhas = erp.cotacoes_abertas(sk_vendedor=sk_vendedor, temperatura=temperatura, limite=_capar(limite))
     return {"total": len(linhas), "cotacoes": _serializar(linhas)}
 
 
@@ -150,7 +163,7 @@ def pedidos_periodo(
         data_fim=data_fim,
         apenas_pendentes=apenas_pendentes,
         sk_vendedor=sk_vendedor,
-        limite=limite,
+        limite=_capar(limite),
     )
     return {"total": len(linhas), "pedidos": _serializar(linhas)}
 
@@ -172,7 +185,7 @@ def resumo_faturamento(
         data_inicio=data_inicio,
         data_fim=data_fim,
         agrupar_por=agrupar_por,
-        limite=limite,
+        limite=_capar(limite),
     )
     return {"total": len(linhas), "agrupado_por": agrupar_por, "resumo": _serializar(linhas)}
 
@@ -184,14 +197,14 @@ def buscar_cliente(termo: str, limite: int = 20) -> dict:
     Resolva aqui o nome falado pelo usuário antes de filtrar pedidos/faturamento
     por cliente.
     """
-    linhas = erp.buscar_cliente_por_nome(termo, limite=limite)
+    linhas = erp.buscar_cliente_por_nome(termo, limite=_capar(limite))
     return {"total": len(linhas), "clientes": _serializar(linhas)}
 
 
 @mcp.tool()
 def buscar_vendedor(termo: str, limite: int = 20) -> dict:
     """Busca vendedores por parte do nome, devolvendo sk_vendedor para usar em filtros."""
-    linhas = erp.buscar_vendedor_por_nome(termo, limite=limite)
+    linhas = erp.buscar_vendedor_por_nome(termo, limite=_capar(limite))
     return {"total": len(linhas), "vendedores": _serializar(linhas)}
 
 
