@@ -34,9 +34,11 @@
   legíveis apenas por root/dono da conta (não públicos), o que limita a exposição
   ao seu círculo de admins. *Ação definitiva:* OAuth nativo (remove a rota
   secreta) — projeto agendado.
-- **[PLANEJADO] Sem rate-limit no endpoint HTTPS público.** cPHulk protege só o SSH.
-  Entropia do token torna brute force inviável, mas não há lockout/alerta em 401s.
-  *Ação:* fail2ban no Apache do VPS.
+- **[OPCIONAL] Sem rate-limit no endpoint HTTPS público.** cPHulk protege só o SSH.
+  Entropia do token (256 bits) torna brute force inviável mesmo sem lockout — o
+  ganho de um rate-limit é marginal (reduzir ruído de bots). *Ação adiada:* se
+  desejado, regra no csf/lfd existente do cPanel (não instalar fail2ban — risco
+  de conflito de firewall em produção).
 - **[RESOLVIDO 2026-06-11] `.env` em texto puro.** ACL endurecida: removido o
   acesso de `BUILTIN\Users`; agora só SYSTEM, Administrators e o dono leem.
 
@@ -66,8 +68,12 @@ Curto prazo (rápido, alto valor):
 - [x] **Log de auditoria** de cada chamada de tool — feito 2026-06-11 (decorator
   `auditar` no `servidor.py`; loga `TOOL <nome> args=<filtros>` no log do serviço).
   Ativa após restart. O "quem" (usuário) virá com OAuth.
-- [ ] fail2ban no Apache do VPS (lockout em 401s repetidos). Requer confirmar o
-  caminho do domlog do subdomínio antes de escrever a jail.
+- [~] fail2ban — **OPCIONAL / baixa prioridade (recomendado adiar).** Cobre
+  força-bruta, mas o token de 256 bits já torna isso inviável; ganho real é só
+  reduzir ruído de bots. fail2ban não está instalado e o VPS é cPanel (já roda
+  csf/lfd) — instalar um 2º daemon de firewall em produção arrisca conflito.
+  Se for fazer, usar o csf/lfd existente, não fail2ban. Log a vigiar (HTTPS):
+  `/etc/apache2/logs/domlogs/mcp.grupoamb.app.br-ssl_log`.
 
 Projeto agendado (fecha 2 itens estruturais de uma vez):
 - [ ] **OAuth nativo no MCP server** → dá identidade por usuário E remove a rota
