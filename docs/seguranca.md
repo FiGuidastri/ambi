@@ -14,8 +14,7 @@
   outros schemas inacessíveis. `.env` atualizado.
   **Residual:** a senha do `wwgrup_admin` apareceu no histórico de chat; trocá-la
   exige alinhar com o ETL da camada gold (que a usa) — pendência do desenvolvedor.
-  Recomendado também restringir `ambi_ro` à origem fixa (`138.186.1.166`) em vez
-  de `@%`, e/ou fechar 3306 à internet.
+  `ambi_ro` já restrito à origem `138.186.1.166` (a VM) desde 2026-06-11.
 
 ### 🟠 Alto
 - **[RESOLVIDO 2026-06-11] Rotacionar bearer token e segredo da URL.** Os valores
@@ -60,7 +59,10 @@
 
 ## Próximas ações (sem nada "aceito e esquecido")
 Curto prazo (rápido, alto valor):
-- [ ] Restringir `ambi_ro` ao IP de saída da empresa (`138.186.1.166`) em vez de `@%`.
+- [x] **Restringir `ambi_ro` ao IP de saída da VM** (`138.186.1.166`) — feito
+  2026-06-11 via `RENAME USER ... TO 'ambi_ro'@'138.186.1.166'`. O banco só aceita
+  conexão vinda da VM; o acesso dos diretores (HTTPS público) não é afetado.
+  *Caveat:* se o IP de saída da VM mudar, atualizar o host do usuário (1 comando).
 - [ ] Log de auditoria de cada chamada de tool no `servidor.py`.
 - [ ] fail2ban no Apache do VPS (lockout em 401s repetidos).
 
