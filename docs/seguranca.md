@@ -18,13 +18,12 @@
   de `@%`, e/ou fechar 3306 à internet.
 
 ### 🟠 Alto
-- **[PENDENTE] Rotacionar bearer token e segredo da URL.** Ambos circularam em
-  texto durante a implantação (curls/logs). Gerar novos antes da divulgação ampla.
-  Lugares a atualizar: `.env` (token), `proxy.conf` do VPS (segredo + token),
-  conector do Claude (URL).
-- **[RESOLVIDO] Sem teto no `limite`.** Parâmetro vinha de input não confiável e ia
-  direto pro `LIMIT`. Adicionado `_capar()` no servidor.py (1..500). Requer
-  restart do serviço para valer.
+- **[RESOLVIDO 2026-06-11] Rotacionar bearer token e segredo da URL.** Os valores
+  expostos na implantação foram trocados (token no `.env` + `proxy.conf` do VPS;
+  segredo da URL no `proxy.conf` + conector). Provado: URL/token antigos → 401;
+  URL nova → 200.
+- **[RESOLVIDO 2026-06-11] Sem teto no `limite`.** `_capar()` no servidor.py
+  (1..500), ativo após restart. Provado: chamada com `limite=999999` retornou 500.
 - **[ACEITO no piloto] Acesso tudo-ou-nada.** Um token = leitura de todos os dados
   comerciais (clientes, preços, margens, faturamento) no escopo BAG. Sem identidade
   por usuário, sem trilha de auditoria. Revisar ao escalar além do piloto.
