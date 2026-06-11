@@ -58,12 +58,17 @@ mensal de intermediários e mantendo controle total.
   válido no domínio da empresa (mcp.grupoamb.app.br).
 - **Duplo controle de acesso**: endereço de conexão secreto + token de
   autenticação obrigatório no servidor; quem não tem ambos é bloqueado.
-- **Somente leitura**: as ferramentas desta fase apenas consultam o ERP —
-  nenhuma pode alterar, incluir ou excluir dados.
+- **Somente leitura, em duplo nível**: as ferramentas apenas consultam o ERP, e
+  o próprio acesso ao banco usa um usuário **restrito a leitura** de um único
+  conjunto de dados — comprovadamente incapaz de alterar, incluir ou excluir.
+- **Volume de consulta limitado**: cada consulta tem teto de linhas, evitando
+  extração em massa.
 - **Sem exposição da rede interna**: nenhuma porta foi aberta para a internet;
   a conexão sai de dentro para fora, pelo padrão de mercado (túnel reverso).
 - **Sistemas existentes intocados**: site, e-mail e banco de dados da empresa
   não sofreram nenhuma alteração.
+- **Revisão de segurança aplicada na entrega**: credenciais de implantação
+  rotacionadas e privilégios de banco reduzidos ao mínimo antes do go-live.
 
 ---
 
@@ -88,7 +93,7 @@ capacidades sobre ela — sem retrabalho de infraestrutura.
 |-------|-----------|
 | Consultas processadas pela IA (Claude/Anthropic) na nuvem | Tráfego criptografado e autenticado; avaliar termos de privacidade corporativos conforme o uso escalar |
 | Queda da conexão externa (internet/energia da VM) | Reconexão automática em segundos; serviços reiniciam sozinhos com a máquina |
-| Credenciais de acesso geradas durante a implantação | Rotação de token planejada antes da divulgação ampla à diretoria |
+| Credenciais de acesso geradas durante a implantação | ✅ Rotacionadas antes do go-live; usuário de banco reduzido a somente-leitura |
 | Autenticação do conector usa rota secreta (limitação atual da plataforma Claude) | Funciona com segurança; evolução para OAuth nativo registrada no backlog |
 
 ---

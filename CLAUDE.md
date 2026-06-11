@@ -29,10 +29,18 @@ Ollama server          CPU-only, porta 11434          (serviço próprio)
 └── llama3.1:8b        resumos, classificação, alertas
 
 VPS Hostgator (grupoamb.app.br)
-└── MySQL — camada gold ERP (acesso pymysql remoto, porta 3306)
+├── MySQL — camada gold ERP (acesso pymysql remoto, porta 3306; usuário
+│           read-only `ambi_ro`, SELECT só em wwgrup_lakehouse_gold)
+├── subdomínio mcp.grupoamb.app.br — proxy reverso (AutoSSL) -> túnel SSH -> VM
+└── usuário `ambitunel` (nologin) — ponta do túnel reverso do MCP
 ```
 
 ## Estado atual da infraestrutura (validado)
+
+> **Fase 1 (ERP → Claude Cowork) ENTREGUE em 11/06/2026** e em produção: diretor
+> consulta o ERP em linguagem natural via conector MCP. Endurecimento de
+> segurança aplicado (ver [docs/seguranca.md](docs/seguranca.md)). Próximo:
+> Fase 2 (pipeline de ingestão) — ver [BACKLOG.md](BACKLOG.md).
 
 - [x] Estrutura de diretórios `C:\ambi\*`
 - [x] Python 3.11.9 (em `C:\Program Files\Python311`, via `py -3.11`) — coexiste com 3.13 default

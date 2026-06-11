@@ -21,10 +21,13 @@
 
 ---
 
-## Fase 1 — ERP → Claude Cowork  ·  **P0 (maior valor, menor esforço)**
+## Fase 1 — ERP → Claude Cowork  ·  ✅ **CONCLUÍDA — entregue 11/06/2026**
 
 Objetivo: primeiro fluxo ponta-a-ponta — diretor consulta o ERP em linguagem
 natural via Claude Cowork. Reaproveita a camada `erp/` já validada.
+**Entregue e endurecido:** os 4 itens abaixo + revisão de segurança aplicada
+(usuário MySQL read-only `ambi_ro`, token/segredo rotacionados, teto de `limite`;
+ver [docs/seguranca.md](docs/seguranca.md)).
 
 - ✅ **1.1 Especializar tools de consulta no `erp/`**
   `cotacoes_abertas` (situacao=ABERTO, ordenada por temperatura), `pedidos_periodo`
@@ -106,13 +109,14 @@ ERP (Fase 1) estarem alimentando dados.
 
 ## Transversal (contínuo)
 
-- ⬜ **Git** — `git init` em `C:\ambi` + commit inicial (`.gitignore` já pronto).
-  Sem isso não há histórico nem rollback. Recomendado antes de iniciar a Fase 1.
-- ⬜ **Atualizar checklist do CLAUDE.md** — marcar a camada `erp/` como concluída.
+- ✅ **Git** — repositório inicializado em `C:\ambi` (branch `main`, só local, sem remote).
+- ✅ **Atualizar checklist do CLAUDE.md** — feito (Fase 1 refletida).
+- 🔄 **Segurança** — revisão aplicada na Fase 1 (read-only MySQL, rotação de
+  segredos, cap de `limite`; ver [docs/seguranca.md](docs/seguranca.md)).
+  Pendências menores registradas no doc: restringir 3306 ao IP da empresa,
+  fail2ban, ACL do `.env`, OAuth nativo (aposenta a rota secreta).
 - ⬜ **Observabilidade** — padronizar logs estruturados rotativos e `/health` em
   todos os serviços HTTP (convenção já definida no CLAUDE.md).
-- ⬜ **Segurança** — revisar exposição de segredos; bearer token forte no MCP;
-  escopo mínimo do usuário MySQL.
 - ⬜ **Qualidade de dados** — `nome_cliente` em `dim_clientes` vem com TAB à
   esquerda (sujeira de origem); avaliar `TRIM()` defensivo nas tools de saída.
 
@@ -120,7 +124,7 @@ ERP (Fase 1) estarem alimentando dados.
 
 ## Ordem recomendada de ataque
 
-1. Transversal: `git init` + atualizar CLAUDE.md *(rápido, destrava rollback)*
-2. Fase 1 completa (1.1 → 1.4) — **primeiro produto utilizável**
-3. Fase 2: 2.1 (pipeline) → 2.2 → 2.3 → 2.4 → 2.5
+1. ✅ Transversal: `git init` + atualizar CLAUDE.md
+2. ✅ Fase 1 completa (1.1 → 1.4) — **entregue 11/06/2026, em produção**
+3. 👉 **Fase 2 (próxima): 2.1 (pipeline) → 2.2 → 2.3 → 2.4 → 2.5**
 4. Fase 3
