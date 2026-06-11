@@ -15,6 +15,8 @@ Endpoints:
     POST /mcp              -> protocolo MCP (streamable-http)          (com auth)
 """
 
+import functools
+import json
 import logging
 import os
 import secrets
@@ -40,6 +42,25 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("mcp-server")
+
+# Logger de auditoria: registra cada chamada de tool (nome + argumentos). O
+# "quem" (identidade por usuário) virá com OAuth; por ora capturamos o quê/quando,
+# que é o que dá rastreabilidade no piloto. Vai para o mesmo log do serviço.
+audit = logging.getLogger("mcp-server.audit")
+
+
+def auditar(func):
+    """Decorator que loga a invocação de uma tool antes de executá-la."""
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            args_str = json.dumps(kwargs, default=str, ensure_ascii=False)
+        except Exception:  # noqa: BLE001 - log nunca pode derrubar a tool
+            args_str = str(kwargs)
+        audit.info("TOOL %s args=%s", func.__name__, args_str)
+        return func(*args, **kwargs)
+
+    return wrapper
 
 # --- Configuração e validação de boot ---------------------------------------
 TOKEN = os.environ.get("MCP_BEARER_TOKEN", "").strip()
@@ -128,6 +149,7 @@ async def health(request: Request) -> Response:
 
 # --- Tools (expõem o pacote erp ao Claude Cowork) ----------------------------
 @mcp.tool()
+@auditar
 def cotacoes_abertas(
     sk_vendedor: Optional[int] = None,
     temperatura: Optional[str] = None,
@@ -145,6 +167,7 @@ def cotacoes_abertas(
 
 
 @mcp.tool()
+@auditar
 def pedidos_periodo(
     data_inicio: date,
     data_fim: date,
@@ -169,6 +192,7 @@ def pedidos_periodo(
 
 
 @mcp.tool()
+@auditar
 def resumo_faturamento(
     data_inicio: date,
     data_fim: date,
@@ -191,6 +215,7 @@ def resumo_faturamento(
 
 
 @mcp.tool()
+@auditar
 def buscar_cliente(termo: str, limite: int = 20) -> dict:
     """Busca clientes por parte do nome, devolvendo sk_cliente para usar em filtros.
 
@@ -202,6 +227,7 @@ def buscar_cliente(termo: str, limite: int = 20) -> dict:
 
 
 @mcp.tool()
+@auditar
 def buscar_vendedor(termo: str, limite: int = 20) -> dict:
     """Busca vendedores por parte do nome, devolvendo sk_vendedor para usar em filtros."""
     linhas = erp.buscar_vendedor_por_nome(termo, limite=_capar(limite))

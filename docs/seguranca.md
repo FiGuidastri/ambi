@@ -63,8 +63,11 @@ Curto prazo (rápido, alto valor):
   2026-06-11 via `RENAME USER ... TO 'ambi_ro'@'138.186.1.166'`. O banco só aceita
   conexão vinda da VM; o acesso dos diretores (HTTPS público) não é afetado.
   *Caveat:* se o IP de saída da VM mudar, atualizar o host do usuário (1 comando).
-- [ ] Log de auditoria de cada chamada de tool no `servidor.py`.
-- [ ] fail2ban no Apache do VPS (lockout em 401s repetidos).
+- [x] **Log de auditoria** de cada chamada de tool — feito 2026-06-11 (decorator
+  `auditar` no `servidor.py`; loga `TOOL <nome> args=<filtros>` no log do serviço).
+  Ativa após restart. O "quem" (usuário) virá com OAuth.
+- [ ] fail2ban no Apache do VPS (lockout em 401s repetidos). Requer confirmar o
+  caminho do domlog do subdomínio antes de escrever a jail.
 
 Projeto agendado (fecha 2 itens estruturais de uma vez):
 - [ ] **OAuth nativo no MCP server** → dá identidade por usuário E remove a rota

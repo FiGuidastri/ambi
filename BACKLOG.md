@@ -111,10 +111,15 @@ ERP (Fase 1) estarem alimentando dados.
 
 - ✅ **Git** — repositório inicializado em `C:\ambi` (branch `main`, só local, sem remote).
 - ✅ **Atualizar checklist do CLAUDE.md** — feito (Fase 1 refletida).
-- 🔄 **Segurança** — revisão aplicada na Fase 1 (read-only MySQL, rotação de
-  segredos, cap de `limite`; ver [docs/seguranca.md](docs/seguranca.md)).
-  Pendências menores registradas no doc: restringir 3306 ao IP da empresa,
-  fail2ban, ACL do `.env`, OAuth nativo (aposenta a rota secreta).
+- 🔄 **Segurança** — revisão aplicada na Fase 1 (read-only MySQL travado ao IP da
+  VM, rotação de segredos, cap de `limite`, ACL do `.env`, log de auditoria; ver
+  [docs/seguranca.md](docs/seguranca.md)). Pendências: fail2ban; trocar senha do
+  `wwgrup_admin` (com time do ETL).
+- ⛔ **OAuth nativo no MCP server — GATE antes de abrir além do piloto.**
+  Dá identidade por usuário (cada diretor loga como ele mesmo, revogação
+  individual) E aposenta a rota secreta da URL. Hoje o piloto usa token único +
+  log de auditoria, suficiente para poucos usuários confiáveis. **Não abrir para
+  novos usuários sem isto.**
 - ⬜ **Observabilidade** — padronizar logs estruturados rotativos e `/health` em
   todos os serviços HTTP (convenção já definida no CLAUDE.md).
 - ⬜ **Qualidade de dados** — `nome_cliente` em `dim_clientes` vem com TAB à
