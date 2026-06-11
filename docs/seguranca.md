@@ -24,24 +24,30 @@
   URL nova → 200.
 - **[RESOLVIDO 2026-06-11] Sem teto no `limite`.** `_capar()` no servidor.py
   (1..500), ativo após restart. Provado: chamada com `limite=999999` retornou 500.
-- **[ACEITO no piloto] Acesso tudo-ou-nada.** Um token = leitura de todos os dados
+- **[PLANEJADO] Acesso tudo-ou-nada.** Um token = leitura de todos os dados
   comerciais (clientes, preços, margens, faturamento) no escopo BAG. Sem identidade
-  por usuário, sem trilha de auditoria. Revisar ao escalar além do piloto.
+  por usuário. *Ação:* (a) **log de auditoria** de cada chamada de tool — curto
+  prazo; (b) **identidade por usuário** via OAuth nativo — projeto agendado
+  (mesma entrega que aposenta a rota secreta).
 
 ### 🟡 Médio
-- **[ACEITO] Segredo na URL aparece nos logs de acesso do Apache** e na config do
-  conector. Cura definitiva: OAuth nativo no MCP server (backlog).
-- **[PENDENTE] Sem rate-limit no endpoint HTTPS público.** cPHulk protege só o SSH.
+- **[PLANEJADO] Segredo na URL nos logs de acesso do Apache.** Os logs do VPS são
+  legíveis apenas por root/dono da conta (não públicos), o que limita a exposição
+  ao seu círculo de admins. *Ação definitiva:* OAuth nativo (remove a rota
+  secreta) — projeto agendado.
+- **[PLANEJADO] Sem rate-limit no endpoint HTTPS público.** cPHulk protege só o SSH.
   Entropia do token torna brute force inviável, mas não há lockout/alerta em 401s.
-  Avaliar fail2ban no Apache do VPS.
-- **[PENDENTE] `.env` em texto puro** legível por qualquer processo sob o usuário da
-  VM. Pós-fix crítico o dano cai muito; ainda assim restringir ACL do `.env`.
+  *Ação:* fail2ban no Apache do VPS.
+- **[RESOLVIDO 2026-06-11] `.env` em texto puro.** ACL endurecida: removido o
+  acesso de `BUILTIN\Users`; agora só SYSTEM, Administrators e o dono leem.
 
-### 🔵 Baixo / informativo
-- **Governança de dados:** resultados das consultas (nomes, valores, margens)
-  trafegam para a nuvem da Anthropic quando o Claude processa. Garantir cobertura
-  contratual/política conforme o uso crescer.
-- **Sem log de auditoria** de invocações de tool (quem perguntou o quê, quando).
+### 🔵 Intrínseco / governança
+- **Processamento na nuvem da Anthropic (NÃO eliminável por código).** Os
+  resultados das consultas trafegam para o Claude quando ele processa a pergunta.
+  Isso é inerente a usar uma IA em nuvem — só desaparece trocando por um modelo
+  self-hosted (contradiz a escolha do produto). *Tratamento:* decisão de negócio
+  via termos contratuais da Anthropic (ex.: zero-retention/Enterprise), não um
+  patch técnico. Item para a diretoria ratificar conscientemente.
 
 ## Controles já implementados (positivos)
 - SQL 100% parametrizado (`%s`, inclusive `LIKE`/`LIMIT`); `GROUP BY` por whitelist
@@ -52,8 +58,21 @@
 - Chave do túnel restrita a `port-forwarding` + usuário `nologin`; backend só no
   loopback do VPS; nenhuma porta de entrada aberta na VM; TLS válido (Let's Encrypt).
 
-## Próximas ações recomendadas (ordem)
-1. Rotacionar token + segredo da URL (antes da diretoria).
-2. Restart do `ambi-mcp-server` para ativar o cap de `limite`.
-3. Restringir `ambi_ro` ao IP de saída e/ou fechar 3306 à internet.
-4. (Backlog) OAuth nativo; fail2ban; ACL do `.env`; log de auditoria de tools.
+## Próximas ações (sem nada "aceito e esquecido")
+Curto prazo (rápido, alto valor):
+- [ ] Restringir `ambi_ro` ao IP de saída da empresa (`138.186.1.166`) em vez de `@%`.
+- [ ] Log de auditoria de cada chamada de tool no `servidor.py`.
+- [ ] fail2ban no Apache do VPS (lockout em 401s repetidos).
+
+Projeto agendado (fecha 2 itens estruturais de uma vez):
+- [ ] **OAuth nativo no MCP server** → dá identidade por usuário E remove a rota
+  secreta da URL. Recomendado antes de ampliar além do piloto.
+
+Coordenação externa:
+- [ ] Rotacionar a senha do `wwgrup_admin` (exposta no histórico) — alinhar com o
+  responsável pelo ETL da camada gold, que também a usa.
+
+Decisão da diretoria:
+- [ ] Ratificar (ou tratar via contrato) o processamento na nuvem da Anthropic.
+
+Concluído: read-only MySQL · rotação token/segredo · cap de `limite` · ACL do `.env`.
