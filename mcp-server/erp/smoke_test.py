@@ -134,6 +134,23 @@ def main() -> None:
         print(f"   {str(r['nome_vendedor'])[:24]:<24} carteira={r['carteira']} "
               f"ativos={r['ativos']} vol_sementes={r['volume']}")
 
+    print("\n20. resumo_faturamento SEMENTES (filtro segmento + quantidade/volume):")
+    for r in resumo_faturamento(ANO_INI, ANO_FIM, agrupar_por="vendedor",
+                                segmento="SEMENTES", limite=3):
+        print(f"   {str(r['grupo'])[:22]:<22} vol={r['quantidade']} | R$ {r['total_faturado']}")
+
+    print("\n21. Paginação em pedidos_periodo (offset): pág1 vs pág2 não repetem:")
+    p1 = listar_pedidos(data_inicio=ANO_INI, data_fim=ANO_FIM, limite=3, offset=0)
+    p2 = listar_pedidos(data_inicio=ANO_INI, data_fim=ANO_FIM, limite=3, offset=3)
+    ids1 = [p["sk_pedido"] for p in p1]
+    ids2 = [p["sk_pedido"] for p in p2]
+    print(f"   pág1={ids1}  pág2={ids2}  sobreposição={set(ids1) & set(ids2)}")
+
+    print("\n22. faturamento_detalhe filtrado por segmento SEMENTES (top 2):")
+    for f in faturamento_detalhe(ANO_INI, ANO_FIM, segmento="SEMENTES", limite=2):
+        print(f"   NF {f['numero_nota']} | {f['produto']} | qtd {f['quantidade']} | "
+              f"R$ {f['vlr_faturado']}")
+
     print("\nSmoke test concluído com sucesso.")
 
 

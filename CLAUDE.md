@@ -139,9 +139,12 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
   - **Amostras**: `amostras` (`tipo` faturadas|pedidos; **ignora** `GRUPO_NEGOCIO`).
   - **Carteira** (relatórios ativos/inativos): `carteira_resumo`, `carteira_clientes`.
   - **Conhecimento**: `buscar_conhecimento` (semântica no ChromaDB, não ERP).
-  - Filtros por cliente/vendedor/produto são combináveis nas tools de ERP. O
-    grouping `segmento` = **segmento de PRODUTO** (`dim_produtos.segmento`); o do
-    cliente é `segmento_cliente`.
+  - Filtros por cliente/vendedor/produto/**segmento (de produto)** são
+    combináveis nas tools de ERP. O grouping/filtro `segmento` = **segmento de
+    PRODUTO** (`dim_produtos.segmento`); o do cliente é `segmento_cliente`.
+    Tools de detalhe (`pedidos_periodo`, `faturamento_detalhe`, `cotacoes_periodo`)
+    têm `offset` (paginação, varre além do teto de 500/chamada). `resumo_faturamento`
+    devolve `quantidade` (volume) além de R$.
   Pontos que só se enxerga lendo o arquivo:
   - `BearerAuthMiddleware` exige `Authorization: Bearer <MCP_BEARER_TOKEN>` em
     tudo menos `GET /health`; usa `secrets.compare_digest`. O servidor **se

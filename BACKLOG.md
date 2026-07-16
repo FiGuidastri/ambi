@@ -75,6 +75,14 @@ ver [docs/seguranca.md](docs/seguranca.md)).
   cliente, segmento de produto. Cobre "ativos: volume × carteira" e "inativos por
   vendedor". Validado no banco.
 
+- ✅ **1.7 Filtro de segmento + volume + paginação** (16/07/2026) — filtro
+  `segmento` (de produto) em `pedidos_periodo`/`faturamento_detalhe`/
+  `resumo_faturamento`/`resumo_pedidos`; `resumo_faturamento` passa a devolver
+  `quantidade` (volume) além de R$; `offset` (paginação) nas tools de detalhe
+  para varrer além do teto por chamada. (`VW_QV_PRECO_VENDA_30` do ERP não é
+  necessária: segmento/quantidade/datas já vêm de `dim_produtos`+`fato_faturamento`;
+  além disso está fora do schema que o `ambi_ro` enxerga.) Smoke test 22 seções.
+
 ---
 
 ## Fase 2 — Ingestão de conhecimento não-ERP  ·  **P1**

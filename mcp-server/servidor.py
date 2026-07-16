@@ -199,14 +199,18 @@ def pedidos_periodo(
     sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
+    segmento: Optional[str] = None,
     limite: int = LIMITE_TOOL,
+    offset: int = 0,
 ) -> dict:
     """Pedidos emitidos num período (datas ISO, ex.: 2026-01-01).
 
     Use para "pedidos do mês/trimestre", "o que está pendente". Com
     `apenas_pendentes=True` traz só status PENDENTE (ainda não atendidos).
     `sk_cliente`, `sk_vendedor` e `sk_produto` filtram — resolva os nomes antes
-    com buscar_cliente/buscar_vendedor/buscar_produto.
+    com buscar_cliente/buscar_vendedor/buscar_produto. `segmento` filtra pelo
+    segmento DO PRODUTO. `offset` pagina (some com `limite` para varrer além do
+    teto de uma chamada: offset=0, depois offset=limite, etc.).
     """
     linhas = erp.pedidos_periodo(
         data_inicio=data_inicio,
@@ -215,9 +219,11 @@ def pedidos_periodo(
         sk_cliente=sk_cliente,
         sk_vendedor=sk_vendedor,
         sk_produto=sk_produto,
+        segmento=segmento,
         limite=_capar(limite),
+        offset=max(0, offset),
     )
-    return {"total": len(linhas), "pedidos": _serializar(linhas)}
+    return {"total": len(linhas), "offset": max(0, offset), "pedidos": _serializar(linhas)}
 
 
 @mcp.tool()
@@ -232,15 +238,17 @@ def resumo_faturamento(
     sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
+    segmento: Optional[str] = None,
     limite: int = LIMITE_TOOL,
 ) -> dict:
-    """Faturamento agregado num período (datas ISO), somando o valor faturado.
+    """Faturamento agregado num período (datas ISO), somando quantidade e R$.
 
-    Use para "quanto faturamos", rankings e totais. `agrupar_por` define a
-    dimensão: vendedor, cliente, segmento (DO PRODUTO), segmento_cliente,
-    produto, linha (de produto), uf ou mes. Devolve, por grupo, qtd de notas,
-    total faturado e total bruto (maior total primeiro). Filtros opcionais por
-    cliente/vendedor/produto (resolva os nomes antes com as tools buscar_*).
+    Use para "quanto faturamos" (em R$ E em volume), rankings e totais.
+    `agrupar_por` define a dimensão: vendedor, cliente, segmento (DO PRODUTO),
+    segmento_cliente, produto, linha (de produto), uf ou mes. Devolve, por grupo,
+    qtd de notas, **quantidade (volume)**, total faturado e total bruto (maior
+    total primeiro). Filtros opcionais por cliente/vendedor/produto e `segmento`
+    (do produto) — resolva os nomes antes com as tools buscar_*.
     """
     linhas = erp.resumo_faturamento(
         data_inicio=data_inicio,
@@ -249,6 +257,7 @@ def resumo_faturamento(
         sk_cliente=sk_cliente,
         sk_vendedor=sk_vendedor,
         sk_produto=sk_produto,
+        segmento=segmento,
         limite=_capar(limite),
     )
     return {"total": len(linhas), "agrupado_por": agrupar_por, "resumo": _serializar(linhas)}
@@ -299,6 +308,7 @@ def cotacoes_periodo(
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
     limite: int = LIMITE_TOOL,
+    offset: int = 0,
 ) -> dict:
     """Cotações incluídas num período (datas ISO) — TODAS, não só as abertas.
 
@@ -307,6 +317,7 @@ def cotacoes_periodo(
     cotacoes_abertas. `situacao` (ex.: 'ABERTO'), `status` (status_cotacao) e
     `temperatura` ('QUENTE'|'MORNO'|'FRIO'|'NULO') são filtros opcionais.
     `sk_cliente`/`sk_vendedor`/`sk_produto` filtram — resolva os nomes antes.
+    `offset` pagina (use com `limite` para varrer além do teto de uma chamada).
     """
     linhas = erp.cotacoes_periodo(
         data_inicio=data_inicio,
@@ -318,8 +329,9 @@ def cotacoes_periodo(
         sk_vendedor=sk_vendedor,
         sk_produto=sk_produto,
         limite=_capar(limite),
+        offset=max(0, offset),
     )
-    return {"total": len(linhas), "cotacoes": _serializar(linhas)}
+    return {"total": len(linhas), "offset": max(0, offset), "cotacoes": _serializar(linhas)}
 
 
 @mcp.tool()
@@ -330,13 +342,17 @@ def faturamento_detalhe(
     sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
+    segmento: Optional[str] = None,
     limite: int = LIMITE_TOOL,
+    offset: int = 0,
 ) -> dict:
     """Faturamento NOTA A NOTA num período (datas ISO) — notas individuais.
 
     Use quando o usuário quer ver as notas em si (número, cliente, produto,
-    valores), não o total. Para somatórios/rankings use resumo_faturamento.
-    Filtros opcionais por cliente/vendedor/produto (resolva os nomes antes).
+    quantidade, valores), não o total. Para somatórios/rankings use
+    resumo_faturamento. Filtros opcionais por cliente/vendedor/produto e
+    `segmento` (do produto). `offset` pagina (use com `limite` para varrer além
+    do teto de uma chamada).
     """
     linhas = erp.faturamento_detalhe(
         data_inicio=data_inicio,
@@ -344,9 +360,11 @@ def faturamento_detalhe(
         sk_cliente=sk_cliente,
         sk_vendedor=sk_vendedor,
         sk_produto=sk_produto,
+        segmento=segmento,
         limite=_capar(limite),
+        offset=max(0, offset),
     )
-    return {"total": len(linhas), "faturamentos": _serializar(linhas)}
+    return {"total": len(linhas), "offset": max(0, offset), "faturamentos": _serializar(linhas)}
 
 
 @mcp.tool()
@@ -361,6 +379,7 @@ def resumo_pedidos(
     sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
+    segmento: Optional[str] = None,
     limite: int = LIMITE_TOOL,
 ) -> dict:
     """Pedidos agregados num período (datas ISO), somando valor e quantidade.
@@ -369,7 +388,7 @@ def resumo_pedidos(
     `agrupar_por`: vendedor, cliente, segmento (DO PRODUTO), segmento_cliente,
     produto, linha, status, uf ou mes. Devolve por grupo: qtd de linhas, qtd
     total, valor total do pedido, valor pendente e margem total. Filtros
-    opcionais por cliente/vendedor/produto.
+    opcionais por cliente/vendedor/produto e `segmento` (do produto).
     """
     linhas = erp.resumo_pedidos(
         data_inicio=data_inicio,
@@ -378,6 +397,7 @@ def resumo_pedidos(
         sk_cliente=sk_cliente,
         sk_vendedor=sk_vendedor,
         sk_produto=sk_produto,
+        segmento=segmento,
         limite=_capar(limite),
     )
     return {"total": len(linhas), "agrupado_por": agrupar_por, "resumo": _serializar(linhas)}

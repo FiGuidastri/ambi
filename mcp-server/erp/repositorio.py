@@ -83,13 +83,17 @@ def listar_pedidos(
     sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
+    segmento: Optional[str] = None,
     status: Optional[str] = None,
     limite: int = LIMITE_PADRAO,
+    offset: int = 0,
 ) -> list[dict]:
     """Consulta base de pedidos (fato_pedidos) com dimensões resolvidas.
 
     Filtros são todos opcionais e combináveis. Período usa data_emissao.
-    Resolva nomes em sk_* antes com buscar_*_por_nome.
+    `segmento` filtra pelo segmento DO PRODUTO (dim_produtos.segmento). `offset`
+    pagina (use com `limite` para varrer além do teto por chamada). Resolva
+    nomes em sk_* antes com buscar_*_por_nome.
     """
     clausulas: list[str] = []
     params: list[Any] = []
@@ -104,6 +108,9 @@ def listar_pedidos(
     if sk_produto is not None:
         clausulas.append("f.sk_produto = %s")
         params.append(sk_produto)
+    if segmento is not None:
+        clausulas.append("p.segmento = %s")
+        params.append(segmento)
     if status is not None:
         clausulas.append("f.status_pedido = %s")
         params.append(status)
@@ -115,6 +122,7 @@ def listar_pedidos(
 
     where = f"WHERE {' AND '.join(clausulas)}" if clausulas else ""
     params.append(limite)
+    params.append(max(0, int(offset)))
 
     sql = f"""
         SELECT
@@ -137,7 +145,7 @@ def listar_pedidos(
         LEFT JOIN dim_produtos   p ON p.sk_produto  = f.sk_produto
         {where}
         ORDER BY f.data_emissao DESC
-        LIMIT %s
+        LIMIT %s OFFSET %s
     """
     with obter_cursor() as cursor:
         cursor.execute(sql, params)
@@ -154,12 +162,13 @@ def listar_cotacoes(
     situacao: Optional[str] = None,
     temperatura: Optional[str] = None,
     limite: int = LIMITE_PADRAO,
+    offset: int = 0,
 ) -> list[dict]:
     """Consulta base de cotações (fato_cotacoes) com dimensões resolvidas.
 
     Período usa data_inclusao. Todos os filtros são opcionais e combináveis:
     `status` (status_cotacao), `situacao` (ex.: 'ABERTO'), `temperatura`
-    ('QUENTE'|'MORNO'|'FRIO'|'NULO'). Resolva nomes em sk_* antes.
+    ('QUENTE'|'MORNO'|'FRIO'|'NULO'). `offset` pagina. Resolva nomes em sk_* antes.
     """
     clausulas: list[str] = []
     params: list[Any] = []
@@ -191,6 +200,7 @@ def listar_cotacoes(
 
     where = f"WHERE {' AND '.join(clausulas)}" if clausulas else ""
     params.append(limite)
+    params.append(max(0, int(offset)))
 
     sql = f"""
         SELECT
@@ -216,7 +226,7 @@ def listar_cotacoes(
         LEFT JOIN dim_produtos   p ON p.sk_produto  = f.sk_produto
         {where}
         ORDER BY f.data_inclusao DESC
-        LIMIT %s
+        LIMIT %s OFFSET %s
     """
     with obter_cursor() as cursor:
         cursor.execute(sql, params)
@@ -229,12 +239,15 @@ def listar_faturamento(
     sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
+    segmento: Optional[str] = None,
     limite: int = LIMITE_PADRAO,
+    offset: int = 0,
 ) -> list[dict]:
     """Consulta base de faturamento (fato_faturamento) com dimensões resolvidas.
 
-    Período usa data_faturamento. Filtros opcionais e combináveis; resolva
-    nomes em sk_* antes com buscar_*_por_nome.
+    Período usa data_faturamento. Filtros opcionais e combináveis; `segmento`
+    filtra pelo segmento DO PRODUTO (dim_produtos.segmento); `offset` pagina.
+    Resolva nomes em sk_* antes com buscar_*_por_nome.
     """
     clausulas: list[str] = []
     params: list[Any] = []
@@ -249,6 +262,9 @@ def listar_faturamento(
     if sk_produto is not None:
         clausulas.append("f.sk_produto = %s")
         params.append(sk_produto)
+    if segmento is not None:
+        clausulas.append("p.segmento = %s")
+        params.append(segmento)
     if GRUPO_NEGOCIO:
         # fato_faturamento NÃO tem coluna `negocio`; só dá para escopar pela
         # classificação do produto. Ver nota no docstring do módulo.
@@ -257,6 +273,7 @@ def listar_faturamento(
 
     where = f"WHERE {' AND '.join(clausulas)}" if clausulas else ""
     params.append(limite)
+    params.append(max(0, int(offset)))
 
     sql = f"""
         SELECT
@@ -278,7 +295,7 @@ def listar_faturamento(
         LEFT JOIN dim_produtos   p ON p.sk_produto  = f.sk_produto
         {where}
         ORDER BY f.data_faturamento DESC
-        LIMIT %s
+        LIMIT %s OFFSET %s
     """
     with obter_cursor() as cursor:
         cursor.execute(sql, params)
@@ -416,14 +433,16 @@ def pedidos_periodo(
     sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
+    segmento: Optional[str] = None,
     limite: int = LIMITE_PADRAO,
+    offset: int = 0,
 ) -> list[dict]:
     """Pedidos emitidos num período (data_emissao). Wrapper sobre listar_pedidos.
 
     O período é obrigatório (é o propósito da tool). `apenas_pendentes=True`
     filtra status_pedido = 'PENDENTE' — útil para "o que ainda não foi
-    atendido". Filtros de cliente/vendedor/produto são opcionais. Herda o
-    escopo GRUPO_NEGOCIO de listar_pedidos.
+    atendido". Filtros de cliente/vendedor/produto/`segmento` (de produto) são
+    opcionais; `offset` pagina. Herda o escopo GRUPO_NEGOCIO de listar_pedidos.
     """
     return listar_pedidos(
         data_inicio=data_inicio,
@@ -431,8 +450,10 @@ def pedidos_periodo(
         sk_cliente=sk_cliente,
         sk_vendedor=sk_vendedor,
         sk_produto=sk_produto,
+        segmento=segmento,
         status="PENDENTE" if apenas_pendentes else None,
         limite=limite,
+        offset=offset,
     )
 
 
@@ -467,15 +488,17 @@ def resumo_faturamento(
     sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
+    segmento: Optional[str] = None,
     limite: int = LIMITE_PADRAO,
 ) -> list[dict]:
-    """Faturamento agregado num período, somando vlr_faturado por dimensão.
+    """Faturamento agregado num período, somando quantidade e vlr_faturado.
 
     `agrupar_por`: 'vendedor'|'cliente'|'segmento'|'produto'|'linha'|'uf'|'mes'.
-    Devolve, por grupo, qtd de notas, total faturado e total bruto, ordenado do
-    maior total para o menor. Filtros opcionais por cliente/vendedor/produto.
-    Respeita GRUPO_NEGOCIO via dim_produtos.grupo_negocio (a fato de faturamento
-    não tem coluna `negocio` própria — ver nota do módulo).
+    Devolve, por grupo, qtd de notas, **quantidade (volume)**, total faturado e
+    total bruto, ordenado do maior total para o menor. Filtros opcionais por
+    cliente/vendedor/produto e `segmento` (do produto). Respeita GRUPO_NEGOCIO
+    via dim_produtos.grupo_negocio (a fato de faturamento não tem coluna
+    `negocio` própria — ver nota do módulo).
     """
     if agrupar_por not in _GRUPOS_FATURAMENTO:
         raise ValueError(
@@ -500,6 +523,12 @@ def resumo_faturamento(
     if sk_produto is not None:
         clausulas.append("f.sk_produto = %s")
         params.append(sk_produto)
+    if segmento is not None:
+        join_produto = "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"
+        if join_produto not in joins:
+            joins.append(join_produto)
+        clausulas.append("p.segmento = %s")
+        params.append(segmento)
 
     if GRUPO_NEGOCIO:
         join_produto = "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"
@@ -513,8 +542,9 @@ def resumo_faturamento(
 
     sql = f"""
         SELECT
-            {col_grupo}                  AS grupo,
-            COUNT(*)                     AS qtd_notas,
+            {col_grupo}                   AS grupo,
+            COUNT(*)                      AS qtd_notas,
+            ROUND(SUM(f.quantidade), 2)   AS quantidade,
             ROUND(SUM(f.vlr_faturado), 2) AS total_faturado,
             ROUND(SUM(f.vlr_bruto), 2)    AS total_bruto
         FROM fato_faturamento f
@@ -539,12 +569,13 @@ def cotacoes_periodo(
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
     limite: int = LIMITE_PADRAO,
+    offset: int = 0,
 ) -> list[dict]:
     """Cotações incluídas num período (data_inclusao) — TODAS, não só as abertas.
 
     Wrapper sobre listar_cotacoes. Use para cotações fechadas/ganhas/perdidas,
     histórico e recortes por status/situação/temperatura/cliente/vendedor/
-    produto. Herda o escopo GRUPO_NEGOCIO (fato_cotacoes.negocio).
+    produto; `offset` pagina. Herda o escopo GRUPO_NEGOCIO (fato_cotacoes.negocio).
     """
     return listar_cotacoes(
         data_inicio=data_inicio,
@@ -556,6 +587,7 @@ def cotacoes_periodo(
         situacao=situacao,
         temperatura=temperatura,
         limite=limite,
+        offset=offset,
     )
 
 
@@ -565,14 +597,16 @@ def faturamento_detalhe(
     sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
+    segmento: Optional[str] = None,
     limite: int = LIMITE_PADRAO,
+    offset: int = 0,
 ) -> list[dict]:
     """Faturamento NOTA A NOTA num período (data_faturamento).
 
     Wrapper sobre listar_faturamento — devolve as notas individuais (numero_nota,
-    cliente, produto, valores), não o agregado do resumo_faturamento. Filtros
-    opcionais por cliente/vendedor/produto. Herda o escopo GRUPO_NEGOCIO
-    (dim_produtos.grupo_negocio).
+    cliente, produto, quantidade, valores), não o agregado do resumo_faturamento.
+    Filtros opcionais por cliente/vendedor/produto/`segmento` (de produto);
+    `offset` pagina. Herda o escopo GRUPO_NEGOCIO (dim_produtos.grupo_negocio).
     """
     return listar_faturamento(
         data_inicio=data_inicio,
@@ -580,7 +614,9 @@ def faturamento_detalhe(
         sk_cliente=sk_cliente,
         sk_vendedor=sk_vendedor,
         sk_produto=sk_produto,
+        segmento=segmento,
         limite=limite,
+        offset=offset,
     )
 
 
@@ -612,6 +648,7 @@ def resumo_pedidos(
     sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
+    segmento: Optional[str] = None,
     limite: int = LIMITE_PADRAO,
 ) -> list[dict]:
     """Pedidos agregados num período (data_emissao), somando valor e quantidade.
@@ -619,8 +656,9 @@ def resumo_pedidos(
     `agrupar_por`: 'vendedor'|'cliente'|'segmento'|'produto'|'linha'|'status'|
     'uf'|'mes'. Devolve por grupo: qtd de linhas de pedido, qtd total, valor
     total do pedido, valor pendente e margem total, do maior valor para o menor.
-    Filtros opcionais por cliente/vendedor/produto. Escopo GRUPO_NEGOCIO via
-    dim_produtos.grupo_negocio (fato_pedidos não tem `negocio` próprio).
+    Filtros opcionais por cliente/vendedor/produto e `segmento` (do produto).
+    Escopo GRUPO_NEGOCIO via dim_produtos.grupo_negocio (fato_pedidos não tem
+    `negocio` próprio).
     """
     if agrupar_por not in _GRUPOS_PEDIDOS:
         raise ValueError(
@@ -645,6 +683,12 @@ def resumo_pedidos(
     if sk_produto is not None:
         clausulas.append("f.sk_produto = %s")
         params.append(sk_produto)
+    if segmento is not None:
+        join_produto = "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"
+        if join_produto not in joins:
+            joins.append(join_produto)
+        clausulas.append("p.segmento = %s")
+        params.append(segmento)
 
     if GRUPO_NEGOCIO:
         join_produto = "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"
