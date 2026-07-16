@@ -8,17 +8,29 @@ import logging
 from datetime import date
 
 from erp import (
+    amostras_faturadas,
+    amostras_pedidos,
     buscar_cliente_por_nome,
+    buscar_produto_por_nome,
+    carteira_clientes,
+    carteira_resumo,
     cotacoes_abertas,
+    cotacoes_periodo,
+    faturamento_detalhe,
     listar_cotacoes,
     listar_faturamento,
     listar_pedidos,
     pedidos_periodo,
+    resumo_cotacoes,
     resumo_faturamento,
+    resumo_pedidos,
     testar_conexao,
 )
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+ANO_INI = date(2026, 1, 1)
+ANO_FIM = date(2026, 12, 31)
 
 
 def main() -> None:
@@ -52,16 +64,75 @@ def main() -> None:
               f"{c['nome_cliente']} | R$ {c['vlr_total_cotacao']}")
 
     print("\n7. Pedidos pendentes em 2026 (top 3):")
-    for p in pedidos_periodo(date(2026, 1, 1), date(2026, 12, 31),
-                             apenas_pendentes=True, limite=3):
+    for p in pedidos_periodo(ANO_INI, ANO_FIM, apenas_pendentes=True, limite=3):
         print(f"   #{p['sk_pedido']} | {p['status_pedido']} | "
               f"{p['nome_cliente']} | pend R$ {p['vlr_total_pendente']}")
 
     print("\n8. Resumo de faturamento 2026 por vendedor (top 3):")
-    for r in resumo_faturamento(date(2026, 1, 1), date(2026, 12, 31),
-                                agrupar_por="vendedor", limite=3):
-        print(f"   {r['grupo']} | {r['qtd_notas']} notas | "
-              f"R$ {r['total_faturado']}")
+    for r in resumo_faturamento(ANO_INI, ANO_FIM, agrupar_por="vendedor", limite=3):
+        print(f"   {r['grupo']} | {r['qtd_notas']} notas | R$ {r['total_faturado']}")
+
+    # --- Cobertura das funções novas ---------------------------------------
+    print("\n9. Busca de produto (termo 'a', top 3) + filtro por produto:")
+    produtos = buscar_produto_por_nome("a", limite=3)
+    for pr in produtos:
+        print(f"   sk={pr['sk_produto']} | {pr['descricao']} | "
+              f"linha={pr['linha_produto']} | grupo={pr['grupo_negocio']}")
+    sk_prod = produtos[0]["sk_produto"] if produtos else None
+    if sk_prod is not None:
+        n = len(pedidos_periodo(ANO_INI, ANO_FIM, sk_produto=sk_prod, limite=5))
+        print(f"   -> pedidos 2026 do produto sk={sk_prod}: {n} linha(s)")
+
+    print("\n10. Cotações do período 2026 (todas, top 3):")
+    for c in cotacoes_periodo(ANO_INI, ANO_FIM, limite=3):
+        print(f"   #{c['sk_cotacao']} | {c['situacao']} | {c['status_cotacao']} | "
+              f"{c['nome_cliente']}")
+
+    print("\n11. Faturamento nota a nota 2026 (top 3):")
+    for f in faturamento_detalhe(ANO_INI, ANO_FIM, limite=3):
+        print(f"   NF {f['numero_nota']} | {f['data_faturamento']} | "
+              f"{f['nome_cliente']} | {f['produto']} | R$ {f['vlr_faturado']}")
+
+    print("\n12. Resumo de pedidos 2026 por produto (top 3):")
+    for r in resumo_pedidos(ANO_INI, ANO_FIM, agrupar_por="produto", limite=3):
+        print(f"   {r['grupo']} | {r['qtd_linhas']} linhas | R$ {r['total_pedido']}")
+
+    print("\n13. Resumo de cotações 2026 por temperatura (top 5):")
+    for r in resumo_cotacoes(ANO_INI, ANO_FIM, agrupar_por="temperatura", limite=5):
+        print(f"   {r['grupo']} | {r['qtd_cotacoes']} cot. | R$ {r['total_cotado']}")
+
+    print("\n14. Amostras faturadas 2026 (top 3, sem escopo de negócio):")
+    for a in amostras_faturadas(ANO_INI, ANO_FIM, limite=3):
+        print(f"   NF {a['numero_nota']} | {a['data_amostra']} | "
+              f"negocio={a['negocio']} | {a['nome_cliente']} | {a['produto']}")
+
+    print("\n15. Amostras pedidos 2026 (top 3, sem escopo de negócio):")
+    for a in amostras_pedidos(ANO_INI, ANO_FIM, limite=3):
+        print(f"   #{a['sk_pedido']} | {a['data_emissao']} | "
+              f"negocio={a['negocio']} | {a['nome_cliente']} | {a['produto']}")
+
+    print("\n16. Resumo de faturamento por segmento DE PRODUTO (top 5):")
+    for r in resumo_faturamento(ANO_INI, ANO_FIM, agrupar_por="segmento", limite=5):
+        print(f"   {r['grupo']} | {r['qtd_notas']} notas | R$ {r['total_faturado']}")
+
+    print("\n17. Carteira por vendedor — ativos/inativos, janela 12m (top 5):")
+    for r in carteira_resumo(meses=12, limite=5):
+        print(f"   {str(r['nome_vendedor'])[:24]:<24} carteira={r['carteira']} "
+              f"ativos={r['ativos']} inativos={r['inativos']} vol={r['volume']}")
+
+    print("\n18. Clientes INATIVOS (12m) do maior vendedor (top 3):")
+    topo = carteira_resumo(meses=12, limite=1)
+    if topo:
+        sk_v = topo[0]["sk_vendedor"]
+        print(f"   vendedor sk={sk_v} ({topo[0]['nome_vendedor']}):")
+        for c in carteira_clientes(sk_vendedor=sk_v, meses=12, status="inativo", limite=3):
+            print(f"     {str(c['nome_cliente'])[:30]:<30} ult={c['ultima_compra']} "
+                  f"dias={c['dias_sem_comprar']} status={c['status']}")
+
+    print("\n19. Carteira SEMENTES por vendedor (segmento de produto, top 3):")
+    for r in carteira_resumo(meses=12, segmento="SEMENTES", limite=3):
+        print(f"   {str(r['nome_vendedor'])[:24]:<24} carteira={r['carteira']} "
+              f"ativos={r['ativos']} vol_sementes={r['volume']}")
 
     print("\nSmoke test concluído com sucesso.")
 

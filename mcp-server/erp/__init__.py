@@ -2,14 +2,23 @@
 
 from .conexao import obter_cursor, testar_conexao
 from .repositorio import (
+    amostras_faturadas,
+    amostras_pedidos,
     buscar_cliente_por_nome,
+    buscar_produto_por_nome,
     buscar_vendedor_por_nome,
+    carteira_clientes,
+    carteira_resumo,
     cotacoes_abertas,
+    cotacoes_periodo,
+    faturamento_detalhe,
     listar_cotacoes,
     listar_faturamento,
     listar_pedidos,
     pedidos_periodo,
+    resumo_cotacoes,
     resumo_faturamento,
+    resumo_pedidos,
 )
 
 __all__ = [
@@ -21,8 +30,18 @@ __all__ = [
     "listar_faturamento",
     "buscar_cliente_por_nome",
     "buscar_vendedor_por_nome",
+    "buscar_produto_por_nome",
     # tools especializadas
     "cotacoes_abertas",
+    "cotacoes_periodo",
     "pedidos_periodo",
+    "faturamento_detalhe",
     "resumo_faturamento",
+    "resumo_pedidos",
+    "resumo_cotacoes",
+    "amostras_faturadas",
+    "amostras_pedidos",
+    # relatórios de carteira
+    "carteira_resumo",
+    "carteira_clientes",
 ]

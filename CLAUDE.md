@@ -1,3 +1,7 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
 # AMBI — Contexto para o Claude Code
 
 > Este arquivo é lido automaticamente pelo Claude Code ao abrir o projeto.
@@ -52,12 +56,17 @@ VPS Hostgator (grupoamb.app.br)
 - [x] Conexão MySQL validada de ponta a ponta (TCP + login + leitura)
 - [x] Schema da camada gold mapeado (22 tabelas, modelo dimensional)
 - [x] Camada erp/ (repositório base) — consultas parametrizadas validadas, smoke test passando
-- [x] MCP server (5 tools ERP, porta 8011, serviço NSSM `ambi-mcp-server`, bearer obrigatório)
+- [x] MCP server (14 tools: 13 ERP + 1 busca semântica, porta 8011, serviço NSSM `ambi-mcp-server`, bearer obrigatório)
 - [x] Acesso externo: túnel reverso SSH p/ VPS + `mcp.grupoamb.app.br` (serviço `ambi-tunel`; ver docs/acesso-externo.md)
 - [x] IP fixo da VM — não é mais necessário (túnel é outbound)
-- [x] Conector Claude Cowork vinculado (5 tools descobertas)
-- [ ] Pipeline de ingestão
-- [ ] Agentes e-mail / arquivos / WhatsApp
+- [x] Conector Claude Cowork vinculado (14 tools descobertas)
+- [x] Pipeline de ingestão (Fase 2.1) — porta 8010, `/ingest` `/health` `/stats`,
+  chunking, dedup SHA-256, embeddings bge-m3 → ChromaDB; **serviço NSSM `ambi-pipeline` Running** (auto-start)
+- [x] Agente de WhatsApp (Fase 2.4) — **serviço `ambi-whatsapp` Running (Automatic), em produção (22/06)**:
+  pareado, capturando grupos reais e ingerindo no pipeline; busca semântica recupera (Node/Baileys 7.x,
+  escopo `WHATSAPP_ESCOPO`=grupos|privado|todos, janela de conversa crash-safe, backlog de downtime via `type:'append'`) — ver [docs/runbook-whatsapp.md](docs/runbook-whatsapp.md)
+- [x] Tool MCP de busca semântica (Fase 2.5) — `buscar_conhecimento` (via `busca.py`, ChromaDB)
+- [ ] Agentes e-mail (Fase 2.3) e arquivos (Fase 2.2 — por último)
 
 ## Schema da camada gold (MySQL)
 
@@ -82,6 +91,14 @@ Tabelas relevantes (entidade do projeto -> tabela real):
 Dimensões: dim_clientes (2023), dim_vendedores (55), dim_produtos (1675),
 dim_filial (11), dim_calendario.
 
+**Carteira (atribuição de cliente a vendedor):** `dim_clientes.cod_representante`
+(double, sem nulos) == `dim_vendedores.sk_vendedor`. É a atribuição **oficial**
+(não derivada de transação) — é o que permite os relatórios de "inativos"
+(cliente atribuído que não compra). Base das tools `carteira_resumo`/
+`carteira_clientes`. Atenção: `dim_produtos.segmento` (segmento do PRODUTO:
+INDUSTRIA/SEMENTES/FERTILIZANTES/AÇUCAR/CAFÉ) é diferente de
+`dim_clientes.segmento` (segmento do cliente) — os relatórios usam o do produto.
+
 Há também um CRM transacional (crm_kanban, crm_acoes, crm_recomendacoes,
 agenda_comercial, usuarios) que NÃO faz parte do escopo do agente ERP fase 1
 — decisão: sincronizar apenas fato_* + dim_*.
@@ -93,6 +110,66 @@ volume é baixo (máx 14k linhas). O MCP server consulta o MySQL direto, sob
 demanda, via consultas parametrizadas. Sem cópia local, sem cache a invalidar.
 O `erp/` é uma camada de repositório (funções de consulta tipadas) que o MCP
 server importa.
+
+## Arquitetura do mcp-server (camada que existe em código)
+
+Três arquivos, em camadas. Entender o todo exige ler os três juntos:
+
+- `erp/conexao.py` — `obter_cursor()` é um context manager que abre **uma
+  conexão por operação** (sem pool) e fecha no fim. Decisão deliberada: o
+  Hostgator compartilhado derruba conexões ociosas e o volume é baixo.
+  Credenciais vêm do `.env` via `load_dotenv` com **caminho explícito** — sob
+  NSSM o CWD do serviço não é `mcp-server/`, então um `load_dotenv()` sem
+  caminho não acharia o arquivo. Mesmo padrão repetido em `servidor.py`.
+- `erp/repositorio.py` — duas camadas na mesma pasta: consultas **base**
+  genéricas (`listar_pedidos/cotacoes/faturamento`, `buscar_*_por_nome`) e
+  **tools especializadas** (`cotacoes_abertas`, `pedidos_periodo`,
+  `resumo_faturamento`) construídas sobre as base. Tudo via placeholders `%s`.
+  No `resumo_faturamento`, o `GROUP BY` é dinâmico mas seguro: só a **chave** é
+  validada contra o dict whitelist `_GRUPOS_FATURAMENTO` (as expressões SQL são
+  literais fixas, nunca input).
+- `servidor.py` — FastMCP em transport **streamable-http**. Importa o pacote
+  `erp` (+ `busca` p/ a semântica) e expõe **14 tools**. Não fala com nenhum
+  modelo nem usa chave Anthropic. Inventário das tools:
+  - **Resolvers** (nome → sk): `buscar_cliente`, `buscar_vendedor`, `buscar_produto`.
+  - **Cotações**: `cotacoes_abertas` (só abertas, por temperatura),
+    `cotacoes_periodo` (todas, por período/status/situação), `resumo_cotacoes` (agregado).
+  - **Pedidos**: `pedidos_periodo` (detalhe), `resumo_pedidos` (agregado).
+  - **Faturamento**: `faturamento_detalhe` (nota a nota), `resumo_faturamento` (agregado).
+  - **Amostras**: `amostras` (`tipo` faturadas|pedidos; **ignora** `GRUPO_NEGOCIO`).
+  - **Carteira** (relatórios ativos/inativos): `carteira_resumo`, `carteira_clientes`.
+  - **Conhecimento**: `buscar_conhecimento` (semântica no ChromaDB, não ERP).
+  - Filtros por cliente/vendedor/produto são combináveis nas tools de ERP. O
+    grouping `segmento` = **segmento de PRODUTO** (`dim_produtos.segmento`); o do
+    cliente é `segmento_cliente`.
+  Pontos que só se enxerga lendo o arquivo:
+  - `BearerAuthMiddleware` exige `Authorization: Bearer <MCP_BEARER_TOKEN>` em
+    tudo menos `GET /health`; usa `secrets.compare_digest`. O servidor **se
+    recusa a subir** sem token (`RuntimeError` no boot).
+  - `TransportSecuritySettings` (anti-DNS-rebinding) valida o header `Host`.
+    Por isso `MCP_HOST_PUBLICO` no `.env` é **obrigatório** quando acessado pelo
+    proxy do VPS — sem ele o `/mcp` responde 421 "Invalid Host header".
+  - `_capar()` limita `limite` a `[1, 500]` (`LIMITE_MAX`): `limite` vem do
+    modelo (input não confiável) e sem teto permitiria exfiltrar a base inteira.
+  - `@auditar` loga nome + argumentos de cada tool (rastreabilidade do piloto;
+    o "quem" virá com OAuth). `_serializar()` converte datas para ISO antes de
+    devolver ao modelo.
+
+### Pegadinha do GRUPO_NEGOCIO (assimetria do data warehouse)
+
+`GRUPO_NEGOCIO` (env, ex.: `BAG`) escopa o agente a uma linha de negócio, mas o
+**critério muda conforme a tabela** — não é um bug, é o modelo:
+- `fato_cotacoes` / `fato_*_amostras` têm coluna própria `negocio`
+  (classificação **comercial**: BAG/OUTROS/SACARIA) — filtra-se nela.
+- `fato_pedidos` / `fato_faturamento` **não** têm `negocio`; só dá para escopar
+  por `dim_produtos.grupo_negocio` (taxonomia **do produto**:
+  BAG/LINER/OUTROS/SACARIA/TEXTIL).
+
+Consequência: "cotações BAG" e "pedidos BAG" são universos definidos por
+critérios diferentes — **não comparáveis 1:1**. E com o filtro de produto ativo,
+o `LEFT JOIN dim_produtos` passa a se comportar como `INNER JOIN` (linhas sem
+produto resolvido caem). Ao escrever consultas novas, replique essa escolha de
+coluna por tabela.
 
 ## Convenções de código
 
@@ -130,6 +207,106 @@ Get-Service ambi-*                      # status de todos
 ```
 
 Logs ficam em `C:\ambi\logs\<servico>.log`.
+
+### mcp-server (Fase 1)
+
+Sempre a partir de `C:\ambi\mcp-server` e com o python do venv:
+```powershell
+# (Re)instalar dependências fixadas
+& C:\ambi\mcp-server\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# Smoke test do repositório ERP — É O ÚNICO "teste" do projeto.
+# Bate no MySQL REAL (não há mocks/CI): exige .env preenchido e rede até o VPS.
+& C:\ambi\mcp-server\.venv\Scripts\python.exe -m erp.smoke_test
+
+# Rodar o MCP server em dev (foreground; lê mcp-server/.env)
+& C:\ambi\mcp-server\.venv\Scripts\python.exe servidor.py
+
+# Health (sem auth) e teste de auth do /mcp
+(Invoke-WebRequest -UseBasicParsing http://localhost:8011/health).Content
+& C:\ambi\nssm\nssm.exe restart ambi-mcp-server   # aplicar mudança de código/.env
+
+# (Re)instalar como serviço NSSM — RODAR COMO ADMINISTRADOR
+& C:\ambi\mcp-server\instalar_servico.ps1
+```
+
+Não há `pytest`, linter ou CI configurado. A verificação é: smoke test verde +
+`/health` 200 + (com token) `initialize` 200 no `/mcp`.
+
+### pipeline (Fase 2.1 — ingestão)
+
+Sempre a partir de `C:\ambi\pipeline` e com o python do venv:
+```powershell
+# (Re)instalar dependências fixadas
+& C:\ambi\pipeline\.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+# Smoke test ponta a ponta — bate no ChromaDB (8012) e Ollama (bge-m3) REAIS.
+# Ingere um doc de teste, valida dedup/busca/stats e LIMPA o que criou.
+& C:\ambi\pipeline\.venv\Scripts\python.exe -m ingestao.smoke_test
+
+# Rodar o pipeline em dev (foreground; lê pipeline/.env; escuta só 127.0.0.1:8010)
+& C:\ambi\pipeline\.venv\Scripts\python.exe servidor.py
+
+# Health (sem auth) e ingestão (com token do .env)
+(Invoke-WebRequest -UseBasicParsing http://localhost:8010/health).Content
+& C:\ambi\nssm\nssm.exe restart ambi-pipeline   # aplicar mudança de código/.env
+
+# (Re)instalar como serviço NSSM — RODAR COMO ADMINISTRADOR
+& C:\ambi\pipeline\instalar_servico.ps1
+```
+
+Arquitetura (em camadas, como o `erp/`): pacote `ingestao/` —
+`config.py` (env explícito + invariantes), `chunking.py`
+(`RecursiveCharacterTextSplitter`, ~1000 chars/overlap 150 em fronteira de
+parágrafo), `embeddings.py` (Ollama `bge-m3`, valida dim 1024 a cada chamada,
+retry com backoff), `vetores.py` (ChromaDB: coleção **única**
+`ambi_conhecimento` cosseno, dedup por `doc_hash`, metadados reservados
+protegidos), `pipeline.py` (orquestra: texto → SHA-256 → dedup → chunks →
+embeddings → grava). `servidor.py` (FastAPI) expõe `/ingest` `/stats` (com
+bearer) e `/health` (sem). **Bind só no loopback** (agentes 2.2–2.4 são locais)
++ bearer obrigatório no boot. Dedup é por **conteúdo** (hash do texto, não da
+origem): reenvio idêntico de qualquer fonte é descartado. `fonte` é vocabulário
+controlado (`arquivo|email|whatsapp`) e vira metadado por chunk junto com
+`embedding_model` — base para a busca semântica da Fase 2.5.
+
+### agente-whatsapp (Fase 2.4 — Node/Baileys)
+
+Único serviço em **Node.js** (ESM). Baileys `7.0.0-rc13` (pinado exato; o
+dist-tag `latest` aponta pra essa RC, `6.x` é `legacy`). Sempre a partir de
+`C:\ambi\agente-whatsapp`:
+```powershell
+npm install                              # instala deps (baileys, pino, qrcode-terminal, dotenv)
+
+# 1) PAREAR (foreground, uma vez): imprime QR -> escanear em Aparelhos conectados
+node index.js                            # (== npm run parear) Ctrl+C apos "WhatsApp conectado"
+
+# 2) Instalar como serviço NSSM — RODAR COMO ADMINISTRADOR (só após parear)
+& C:\ambi\agente-whatsapp\instalar_servico.ps1   # cria ambi-whatsapp
+
+Get-Content C:\ambi\logs\agente-whatsapp.log -Wait -Tail 30   # acompanhar
+```
+Runbook completo de pareamento/reconexão: [docs/runbook-whatsapp.md](docs/runbook-whatsapp.md).
+
+Arquitetura (`src/`): `config.js` (.env explícito, valida token no boot),
+`logger.js` (pino; **logger do Baileys travado em `warn`** e separado do da app
+— em debug/trace o Baileys vaza corpos de mensagem; `redact` defensivo),
+`conexao.js` (makeWASocket + máquina de reconexão: single-flight + geração +
+backoff; `411` terminal **sem apagar sessão**, `401/500` re-pareiam, `515` com
+cap; `acaoParaCodigo` é função pura testável), `mensagens.js` (handler
+`messages.upsert`: `type` `'notify'` (ao vivo) **e** `'append'` (backlog offline reentregue no reconnect — até ~100 msgs; ver runbook), escopo via `WHATSAPP_ESCOPO` (`grupos|privado|todos`, default `todos`: grupos `@g.us` + DM `@s.whatsapp.net`/`@lid`; status/broadcast/newsletter sempre fora), `extractMessageContent`
+antes de ler texto p/ cobrir efêmeras/view-once), `buffer.js` (janela de conversa
+por chat, crash-safe: escrita atômica tmp+rename, fila de saída durável `outbox/`,
+dedup intra-janela por id, fronteira **estável** p/ casar com a dedup por hash do
+pipeline), `clientePipeline.js` (POST `/ingest`, bearer, retry/backoff, `400/422`=descarta,
+transitório=mantém na outbox). Decisões fixas: escopo configurável por
+`WHATSAPP_ESCOPO` (grupos e/ou DM 1:1 — `chatNoEscopo` em `mensagens.js`; em DM
+não há `groupMetadata`, então `chat_nome`/autor caem para `pushName`/jid); ignora
+histórico do pareamento; QR só em TTY (em serviço, QR = sessão inválida → log
+fatal). Estado operacional em `agente-whatsapp/estado/` (gitignored; contém texto
+de conversa — agora inclui conversas privadas, ver nota de privacidade abaixo).
+**Pegadinha:** Windows não tem SIGTERM real — o NSSM para via console ctrl event;
+o agente ouve `SIGINT`/`SIGTERM`/`SIGBREAK` e sela os buffers no shutdown
+(`AppStopMethodConsole` dá a janela).
 
 ## Ambiente Windows — pegadinhas conhecidas
 

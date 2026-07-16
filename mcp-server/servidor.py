@@ -36,6 +36,7 @@ from starlette.requests import Request  # noqa: E402
 from starlette.responses import JSONResponse, Response  # noqa: E402
 
 import erp  # noqa: E402
+import busca  # noqa: E402  (busca semantica no ChromaDB — Fase 2.5)
 
 logging.basicConfig(
     level=os.environ.get("LOG_LEVEL", "INFO").upper(),
@@ -92,6 +93,20 @@ def _capar(limite: int) -> int:
         return max(1, min(int(limite), LIMITE_MAX))
     except (TypeError, ValueError):
         return LIMITE_TOOL
+
+
+# Teto menor para a busca semântica: cada resultado é um trecho de texto que vai
+# para o contexto do modelo; muitos trechos incham a resposta sem ganho.
+LIMITE_BUSCA_PADRAO = 5
+LIMITE_BUSCA_MAX = 20
+
+
+def _capar_busca(limite: int) -> int:
+    """Restringe o limite de resultados de busca a [1, LIMITE_BUSCA_MAX]."""
+    try:
+        return max(1, min(int(limite), LIMITE_BUSCA_MAX))
+    except (TypeError, ValueError):
+        return LIMITE_BUSCA_PADRAO
 
 _hosts_permitidos = [f"localhost:{PORTA}", f"127.0.0.1:{PORTA}"]
 _origens_permitidas = [f"http://localhost:{PORTA}", f"http://127.0.0.1:{PORTA}"]
@@ -153,16 +168,25 @@ async def health(request: Request) -> Response:
 def cotacoes_abertas(
     sk_vendedor: Optional[int] = None,
     temperatura: Optional[str] = None,
+    sk_cliente: Optional[int] = None,
+    sk_produto: Optional[int] = None,
     limite: int = LIMITE_TOOL,
 ) -> dict:
     """Cotações em aberto (aguardando fechamento), priorizadas por temperatura.
 
     Use para perguntas sobre cotações pendentes/abertas, oportunidades quentes
     ou follow-up comercial. Ordena QUENTE > MORNO > FRIO > NULO.
-    `temperatura` filtra um nível ('QUENTE'|'MORNO'|'FRIO'|'NULO'). `sk_vendedor`
-    filtra um vendedor — resolva o nome antes com a tool buscar_vendedor.
+    `temperatura` filtra um nível ('QUENTE'|'MORNO'|'FRIO'|'NULO'). `sk_vendedor`,
+    `sk_cliente` e `sk_produto` filtram — resolva os nomes antes com
+    buscar_vendedor/buscar_cliente/buscar_produto.
     """
-    linhas = erp.cotacoes_abertas(sk_vendedor=sk_vendedor, temperatura=temperatura, limite=_capar(limite))
+    linhas = erp.cotacoes_abertas(
+        sk_vendedor=sk_vendedor,
+        temperatura=temperatura,
+        sk_cliente=sk_cliente,
+        sk_produto=sk_produto,
+        limite=_capar(limite),
+    )
     return {"total": len(linhas), "cotacoes": _serializar(linhas)}
 
 
@@ -172,20 +196,25 @@ def pedidos_periodo(
     data_inicio: date,
     data_fim: date,
     apenas_pendentes: bool = False,
+    sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
+    sk_produto: Optional[int] = None,
     limite: int = LIMITE_TOOL,
 ) -> dict:
     """Pedidos emitidos num período (datas ISO, ex.: 2026-01-01).
 
     Use para "pedidos do mês/trimestre", "o que está pendente". Com
     `apenas_pendentes=True` traz só status PENDENTE (ainda não atendidos).
-    `sk_vendedor` filtra um vendedor (resolva o nome com buscar_vendedor).
+    `sk_cliente`, `sk_vendedor` e `sk_produto` filtram — resolva os nomes antes
+    com buscar_cliente/buscar_vendedor/buscar_produto.
     """
     linhas = erp.pedidos_periodo(
         data_inicio=data_inicio,
         data_fim=data_fim,
         apenas_pendentes=apenas_pendentes,
+        sk_cliente=sk_cliente,
         sk_vendedor=sk_vendedor,
+        sk_produto=sk_produto,
         limite=_capar(limite),
     )
     return {"total": len(linhas), "pedidos": _serializar(linhas)}
@@ -196,19 +225,30 @@ def pedidos_periodo(
 def resumo_faturamento(
     data_inicio: date,
     data_fim: date,
-    agrupar_por: Literal["vendedor", "cliente", "segmento", "mes"] = "vendedor",
+    agrupar_por: Literal[
+        "vendedor", "cliente", "segmento", "segmento_cliente",
+        "produto", "linha", "uf", "mes",
+    ] = "vendedor",
+    sk_cliente: Optional[int] = None,
+    sk_vendedor: Optional[int] = None,
+    sk_produto: Optional[int] = None,
     limite: int = LIMITE_TOOL,
 ) -> dict:
     """Faturamento agregado num período (datas ISO), somando o valor faturado.
 
     Use para "quanto faturamos", rankings e totais. `agrupar_por` define a
-    dimensão: vendedor, cliente, segmento (do cliente) ou mes. Devolve, por
-    grupo, qtd de notas, total faturado e total bruto (maior total primeiro).
+    dimensão: vendedor, cliente, segmento (DO PRODUTO), segmento_cliente,
+    produto, linha (de produto), uf ou mes. Devolve, por grupo, qtd de notas,
+    total faturado e total bruto (maior total primeiro). Filtros opcionais por
+    cliente/vendedor/produto (resolva os nomes antes com as tools buscar_*).
     """
     linhas = erp.resumo_faturamento(
         data_inicio=data_inicio,
         data_fim=data_fim,
         agrupar_por=agrupar_por,
+        sk_cliente=sk_cliente,
+        sk_vendedor=sk_vendedor,
+        sk_produto=sk_produto,
         limite=_capar(limite),
     )
     return {"total": len(linhas), "agrupado_por": agrupar_por, "resumo": _serializar(linhas)}
@@ -232,6 +272,289 @@ def buscar_vendedor(termo: str, limite: int = 20) -> dict:
     """Busca vendedores por parte do nome, devolvendo sk_vendedor para usar em filtros."""
     linhas = erp.buscar_vendedor_por_nome(termo, limite=_capar(limite))
     return {"total": len(linhas), "vendedores": _serializar(linhas)}
+
+
+@mcp.tool()
+@auditar
+def buscar_produto(termo: str, limite: int = 20) -> dict:
+    """Busca produtos por parte da descrição, devolvendo sk_produto para filtros.
+
+    Resolva aqui o produto falado pelo usuário antes de filtrar pedidos,
+    cotações, faturamento ou amostras por produto. Devolve também linha_produto
+    e grupo_negocio (taxonomia do produto: BAG/LINER/OUTROS/SACARIA/TEXTIL).
+    """
+    linhas = erp.buscar_produto_por_nome(termo, limite=_capar(limite))
+    return {"total": len(linhas), "produtos": _serializar(linhas)}
+
+
+@mcp.tool()
+@auditar
+def cotacoes_periodo(
+    data_inicio: date,
+    data_fim: date,
+    status: Optional[str] = None,
+    situacao: Optional[str] = None,
+    temperatura: Optional[str] = None,
+    sk_cliente: Optional[int] = None,
+    sk_vendedor: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Cotações incluídas num período (datas ISO) — TODAS, não só as abertas.
+
+    Use para histórico e recortes: cotações fechadas/ganhas/perdidas, por
+    período. Para SÓ as abertas priorizadas por temperatura, prefira
+    cotacoes_abertas. `situacao` (ex.: 'ABERTO'), `status` (status_cotacao) e
+    `temperatura` ('QUENTE'|'MORNO'|'FRIO'|'NULO') são filtros opcionais.
+    `sk_cliente`/`sk_vendedor`/`sk_produto` filtram — resolva os nomes antes.
+    """
+    linhas = erp.cotacoes_periodo(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        status=status,
+        situacao=situacao,
+        temperatura=temperatura,
+        sk_cliente=sk_cliente,
+        sk_vendedor=sk_vendedor,
+        sk_produto=sk_produto,
+        limite=_capar(limite),
+    )
+    return {"total": len(linhas), "cotacoes": _serializar(linhas)}
+
+
+@mcp.tool()
+@auditar
+def faturamento_detalhe(
+    data_inicio: date,
+    data_fim: date,
+    sk_cliente: Optional[int] = None,
+    sk_vendedor: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Faturamento NOTA A NOTA num período (datas ISO) — notas individuais.
+
+    Use quando o usuário quer ver as notas em si (número, cliente, produto,
+    valores), não o total. Para somatórios/rankings use resumo_faturamento.
+    Filtros opcionais por cliente/vendedor/produto (resolva os nomes antes).
+    """
+    linhas = erp.faturamento_detalhe(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        sk_cliente=sk_cliente,
+        sk_vendedor=sk_vendedor,
+        sk_produto=sk_produto,
+        limite=_capar(limite),
+    )
+    return {"total": len(linhas), "faturamentos": _serializar(linhas)}
+
+
+@mcp.tool()
+@auditar
+def resumo_pedidos(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: Literal[
+        "vendedor", "cliente", "segmento", "segmento_cliente",
+        "produto", "linha", "status", "uf", "mes",
+    ] = "vendedor",
+    sk_cliente: Optional[int] = None,
+    sk_vendedor: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Pedidos agregados num período (datas ISO), somando valor e quantidade.
+
+    Use para "quanto pedimos/vendemos em pedidos", rankings e totais de pedidos.
+    `agrupar_por`: vendedor, cliente, segmento (DO PRODUTO), segmento_cliente,
+    produto, linha, status, uf ou mes. Devolve por grupo: qtd de linhas, qtd
+    total, valor total do pedido, valor pendente e margem total. Filtros
+    opcionais por cliente/vendedor/produto.
+    """
+    linhas = erp.resumo_pedidos(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        agrupar_por=agrupar_por,
+        sk_cliente=sk_cliente,
+        sk_vendedor=sk_vendedor,
+        sk_produto=sk_produto,
+        limite=_capar(limite),
+    )
+    return {"total": len(linhas), "agrupado_por": agrupar_por, "resumo": _serializar(linhas)}
+
+
+@mcp.tool()
+@auditar
+def resumo_cotacoes(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: Literal[
+        "vendedor", "cliente", "produto", "linha", "segmento",
+        "negocio", "temperatura", "status", "situacao", "uf", "mes",
+    ] = "vendedor",
+    sk_cliente: Optional[int] = None,
+    sk_vendedor: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Cotações agregadas num período (datas ISO), somando valor e margem.
+
+    Use para "quanto cotamos", rankings e totais de cotações. `agrupar_por`:
+    vendedor, cliente, produto, linha, segmento, negocio, temperatura, status,
+    situacao, uf ou mes. Devolve por grupo: qtd de cotações, qtd total, valor
+    total cotado e margem de contribuição total. Filtros opcionais por cliente/
+    vendedor/produto.
+    """
+    linhas = erp.resumo_cotacoes(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        agrupar_por=agrupar_por,
+        sk_cliente=sk_cliente,
+        sk_vendedor=sk_vendedor,
+        sk_produto=sk_produto,
+        limite=_capar(limite),
+    )
+    return {"total": len(linhas), "agrupado_por": agrupar_por, "resumo": _serializar(linhas)}
+
+
+@mcp.tool()
+@auditar
+def amostras(
+    tipo: Literal["faturadas", "pedidos"],
+    data_inicio: date,
+    data_fim: date,
+    sk_cliente: Optional[int] = None,
+    sk_vendedor: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Amostras num período (datas ISO). `tipo`: 'faturadas' ou 'pedidos'.
+
+    'faturadas' = amostras que viraram nota fiscal (fato_fat_amostras, por
+    data_amostra). 'pedidos' = pedidos de amostra (fato_pedidos_amostras, por
+    data_emissao). NÃO respeita o escopo GRUPO_NEGOCIO — traz todos os negócios;
+    a coluna `negocio` vem em cada linha. Filtros opcionais por cliente/vendedor/
+    produto (resolva os nomes antes com as tools buscar_*).
+    """
+    if tipo == "faturadas":
+        linhas = erp.amostras_faturadas(
+            data_inicio=data_inicio,
+            data_fim=data_fim,
+            sk_cliente=sk_cliente,
+            sk_vendedor=sk_vendedor,
+            sk_produto=sk_produto,
+            limite=_capar(limite),
+        )
+    else:
+        linhas = erp.amostras_pedidos(
+            data_inicio=data_inicio,
+            data_fim=data_fim,
+            sk_cliente=sk_cliente,
+            sk_vendedor=sk_vendedor,
+            sk_produto=sk_produto,
+            limite=_capar(limite),
+        )
+    return {"total": len(linhas), "tipo": tipo, "amostras": _serializar(linhas)}
+
+
+@mcp.tool()
+@auditar
+def carteira_resumo(
+    meses: int = 12,
+    data_ref: Optional[date] = None,
+    segmento: Optional[str] = None,
+    sk_vendedor: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Carteira por vendedor: ativos vs inativos, volume e R$ (relatório).
+
+    Para cada vendedor devolve: carteira (nº de clientes atribuídos), ativos,
+    inativos, volume (quantidade) e total R$ na janela. Ativo = comprou nos
+    últimos `meses` a partir de `data_ref` (default hoje). `segmento` restringe
+    ao segmento DO PRODUTO ('INDUSTRIA'|'SEMENTES'|'FERTILIZANTES'|'AÇUCAR'|
+    'CAFÉ'). `sk_vendedor` limita a um vendedor (resolva o nome com
+    buscar_vendedor). Considera TODAS as compras do cliente. É a base do
+    relatório 'ativos × carteira por vendedor'.
+    """
+    linhas = erp.carteira_resumo(
+        meses=meses,
+        data_ref=data_ref,
+        segmento=segmento,
+        sk_vendedor=sk_vendedor,
+        limite=_capar(limite),
+    )
+    return {"total": len(linhas), "meses_recencia": meses, "carteira": _serializar(linhas)}
+
+
+@mcp.tool()
+@auditar
+def carteira_clientes(
+    sk_vendedor: Optional[int] = None,
+    meses: int = 12,
+    data_ref: Optional[date] = None,
+    segmento: Optional[str] = None,
+    status: Literal["todos", "ativo", "inativo"] = "todos",
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Clientes da carteira, cliente a cliente, com status e recência (relatório).
+
+    Lista cada cliente com: última compra, dias sem comprar, volume (quantidade)
+    e R$ na janela dos últimos `meses` (a partir de `data_ref`, default hoje).
+    `status` filtra 'ativo'|'inativo'|'todos'. `segmento` restringe ao segmento
+    DO PRODUTO. `sk_vendedor` limita a um vendedor (RECOMENDADO — a carteira
+    inteira é grande; resolva o nome com buscar_vendedor). Use para "quais
+    clientes do vendedor X estão inativos".
+    """
+    linhas = erp.carteira_clientes(
+        sk_vendedor=sk_vendedor,
+        meses=meses,
+        data_ref=data_ref,
+        segmento=segmento,
+        status=status,
+        limite=_capar(limite),
+    )
+    return {"total": len(linhas), "status": status, "clientes": _serializar(linhas)}
+
+
+@mcp.tool()
+@auditar
+def buscar_conhecimento(
+    consulta: str,
+    fonte: Optional[Literal["whatsapp", "email", "arquivo"]] = None,
+    limite: int = LIMITE_BUSCA_PADRAO,
+) -> dict:
+    """Busca semântica em CONVERSAS e COMUNICAÇÕES (WhatsApp, e-mail, arquivos) — não no ERP.
+
+    Devolve TRECHOS de texto (o que as pessoas escreveram), não dados estruturados.
+    Busca por SIGNIFICADO, não palavra exata: descreva o assunto. `fonte` filtra a
+    origem ('whatsapp'|'email'|'arquivo'); omita para buscar em tudo. Cada resultado
+    traz o texto, a origem (ex.: nome do grupo), a data e a similaridade (0..1).
+
+    USE para contexto/qualitativo:
+    - "O que foi combinado com o cliente ABC sobre prazo de pagamento?"
+    - "Teve alguma mensagem no WhatsApp sobre o problema de entrega?"
+    - "O que conversaram no grupo de desenvolvimento?"
+
+    NÃO use para números/dados estruturados do ERP — use as tools de ERP:
+    - "Quantas cotações abertas temos?"  -> cotacoes_abertas
+    - "Pedidos do cliente ABC no mês"     -> pedidos_periodo / buscar_cliente
+    - "Quanto faturamos por vendedor?"    -> resumo_faturamento
+    """
+    try:
+        resultados = busca.busca_semantica(
+            consulta=consulta, fonte=fonte, limite=_capar_busca(limite)
+        )
+        return {"total": len(resultados), "consulta": consulta, "resultados": resultados}
+    except Exception as erro:  # noqa: BLE001 - não vazar internals ao cliente
+        # Detalhe completo (modelo/dim, ChromaDB/Ollama offline) fica no log do
+        # serviço; ao Claude vai só uma mensagem limpa, sem stack nem arquitetura.
+        logger.error("Falha em buscar_conhecimento: %s", erro)
+        return {
+            "total": 0,
+            "consulta": consulta,
+            "resultados": [],
+            "erro": "busca de conhecimento indisponível no momento",
+        }
 
 
 # --- App / inicialização -----------------------------------------------------
