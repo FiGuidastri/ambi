@@ -148,6 +148,12 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         if request.url.path == "/health":
             return await call_next(request)
+        if request.url.path.rstrip("/") != "/mcp":
+            # Sondas de OAuth do conector do Claude (/.well-known/*, /register,
+            # /404.shtml do Apache): 404 limpo. Responder 401 faz o cliente
+            # insistir no fluxo OAuth e falhar com "erro no serviço de login".
+            logger.info("Rota inexistente: %s", request.url.path)
+            return JSONResponse({"detail": "não encontrado"}, status_code=404)
         recebido = request.headers.get("authorization", "")
         # compare_digest evita timing attack na comparação do token.
         if not secrets.compare_digest(recebido, self._esperado):
