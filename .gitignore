@@ -17,6 +17,9 @@ npm-debug.log*
 sessions/
 auth_info*/
 
+# Estado operacional do agente de WhatsApp (janelas/outbox — contêm texto de conversa)
+agente-whatsapp/estado/
+
 # Dados locais
 chromadb/data/
 *.sqlite
