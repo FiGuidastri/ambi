@@ -56,10 +56,10 @@ VPS Hostgator (grupoamb.app.br)
 - [x] Conexão MySQL validada de ponta a ponta (TCP + login + leitura)
 - [x] Schema da camada gold mapeado (22 tabelas, modelo dimensional)
 - [x] Camada erp/ (repositório base) — consultas parametrizadas validadas, smoke test passando
-- [x] MCP server (14 tools: 13 ERP + 1 busca semântica, porta 8011, serviço NSSM `ambi-mcp-server`, bearer obrigatório)
+- [x] MCP server (22 tools: 13 ERP + 8 NDC + 1 busca semântica, porta 8011, serviço NSSM `ambi-mcp-server`, bearer obrigatório)
 - [x] Acesso externo: túnel reverso SSH p/ VPS + `mcp.grupoamb.app.br` (serviço `ambi-tunel`; ver docs/acesso-externo.md)
 - [x] IP fixo da VM — não é mais necessário (túnel é outbound)
-- [x] Conector Claude Cowork vinculado (14 tools descobertas)
+- [x] Conector Claude Cowork vinculado (14 tools descobertas; **re-sincronizar para ver as 8 `ndc_*`**)
 - [x] Pipeline de ingestão (Fase 2.1) — porta 8010, `/ingest` `/health` `/stats`,
   chunking, dedup SHA-256, embeddings bge-m3 → ChromaDB; **serviço NSSM `ambi-pipeline` Running** (auto-start)
 - [x] Agente de WhatsApp (Fase 2.4) — **serviço `ambi-whatsapp` Running (Automatic), em produção (22/06)**:
@@ -129,7 +129,8 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
   validada contra o dict whitelist `_GRUPOS_FATURAMENTO` (as expressões SQL são
   literais fixas, nunca input).
 - `servidor.py` — FastMCP em transport **streamable-http**. Importa o pacote
-  `erp` (+ `busca` p/ a semântica) e expõe **14 tools**. Não fala com nenhum
+  `erp` (+ `ndc` p/ o laticínio, + `busca` p/ a semântica) e expõe **22 tools**. Não fala
+  com nenhum
   modelo nem usa chave Anthropic. Inventário das tools:
   - **Resolvers** (nome → sk): `buscar_cliente`, `buscar_vendedor`, `buscar_produto`.
   - **Cotações**: `cotacoes_abertas` (só abertas, por temperatura),
@@ -139,6 +140,8 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
   - **Amostras**: `amostras` (`tipo` faturadas|pedidos; **ignora** `GRUPO_NEGOCIO`).
   - **Carteira** (relatórios ativos/inativos): `carteira_resumo`, `carteira_clientes`.
   - **Conhecimento**: `buscar_conhecimento` (semântica no ChromaDB, não ERP).
+  - **Nata do Campo** (prefixo `ndc_*`, 8 tools): universo SEPARADO do ERP —
+    outra empresa, outros schemas, outros produtos. Ver seção própria abaixo.
   - Filtros por cliente/vendedor/produto/**segmento (de produto)** são
     combináveis nas tools de ERP. O grouping/filtro `segmento` = **segmento de
     PRODUTO** (`dim_produtos.segmento`); o do cliente é `segmento_cliente`.
@@ -173,6 +176,58 @@ critérios diferentes — **não comparáveis 1:1**. E com o filtro de produto a
 o `LEFT JOIN dim_produtos` passa a se comportar como `INNER JOIN` (linhas sem
 produto resolvido caem). Ao escrever consultas novas, replique essa escolha de
 coluna por tabela.
+
+## Nata do Campo (NDC) — laticínio, universo separado do ERP
+
+Segunda fonte de dados do agente, adicionada em 24/08/2026. **Não tem chave em
+comum com o ERP** (outra empresa, outros clientes, outros produtos: leite,
+iogurte, queijo) — nunca cruzar nem somar com as tools de ERP. Mesmo servidor
+MySQL do Hostgator, dois schemas próprios, acessados pelo mesmo usuário
+read-only `ambi_ro` (que precisou de `GRANT SELECT` nos dois):
+
+| Schema            | View                            | Grão                    | Linhas |
+|-------------------|---------------------------------|-------------------------|--------|
+| `dw_amb`          | `gold_faturamento_ndc_venda`    | item de NF (FAT.TERCEIRO)| 4.814 |
+| `dw_amb`          | `gold_faturamento_ndc_troca`    | item de NF (FAT.REMESSA) |   475 |
+| `dw_amb`          | `gold_pedidos_ndc`              | **item** de pedido       | 2.611 |
+| `crm_natadocampo` | `vw_acoes_sdr`                  | ação de prospecção       |   697 |
+| `crm_natadocampo` | `vw_acoes_vendedor`             | ação do vendedor         |    36 |
+| `crm_natadocampo` | `vw_repasse_sdr_vendedor`       | **lead** repassado       |    28 |
+
+Código: pacote `mcp-server/ndc/` espelhando o `erp/` — `conexao.py` (só
+re-exporta `erp.conexao.obter_cursor` + constantes de schema; ponto de extensão
+se o NDC migrar de servidor), `repositorio.py` (consultas), `smoke_test.py`.
+As views já vêm desnormalizadas: **não há dimensão nem surrogate key**, os
+filtros por nome são `LIKE` direto — por isso as tools NDC não precisam de
+resolvers (`buscar_cliente` etc. são só do ERP).
+
+8 tools, todas prefixadas `ndc_`: `ndc_resumo_faturamento` /
+`ndc_faturamento_detalhe` (param `tipo`: venda|troca|ambos),
+`ndc_resumo_pedidos` / `ndc_pedidos`, `ndc_resumo_acoes` / `ndc_acoes`
+(param `origem`: sdr|vendedor), `ndc_resumo_repasses` / `ndc_repasses`.
+
+### Pegadinhas do NDC (todas confirmadas contra os dados, não presumidas)
+
+- **A coluna `registo` do faturamento é lixo**: 100% das linhas divergem de
+  `ano`/`mes`/`dia`, com valores de `0000-00-00` a `9962-05-06`. O período é
+  filtrado por `(ano*10000+mes*100+dia)` e a data devolvida ao modelo é
+  reconstruída; `registo` **nunca** sai na resposta. Ao escrever consulta nova
+  nessas views, repita isso — usar `registo` produz relatório silenciosamente
+  errado.
+- **`quant` mistura unidades de medida**: o mesmo `cod_produto` aparece em
+  LITRO e GRAMA (e há QUILOGRAMA no queijo). Todo agregado devolve `unidades`
+  junto; se vier mais de uma, `quantidade` e `preco_medio` não são reportáveis
+  como volume/preço.
+- **Venda e troca são disjuntas** (0 linhas em comum por `seq_base_fat_aux`):
+  `tipo='ambos'` faz UNION sem risco de dupla contagem.
+- **`gold_pedidos_ndc` é item de pedido**: 2.611 linhas para 1.358 pedidos. Os
+  resumos separam `linhas` de `pedidos_distintos`.
+- **`GRUPO_NEGOCIO` (BAG) não se aplica ao NDC** — nessas views `negocio` é
+  sempre 'OUTROS'. Nenhuma consulta do pacote `ndc` lê essa env.
+- **A receita da `vw_repasse_sdr_vendedor` vem do CRM, não do fiscal**: não
+  confrontar nem somar com `ndc_resumo_faturamento` (universos diferentes).
+- O CRM do NDC é recente (ações desde 26/06/2026, repasses desde 24/07/2026) —
+  volumes pequenos são o estado real da base, não bug de filtro.
 
 ## Convenções de código
 
@@ -221,6 +276,10 @@ Sempre a partir de `C:\ambi\mcp-server` e com o python do venv:
 # Smoke test do repositório ERP — É O ÚNICO "teste" do projeto.
 # Bate no MySQL REAL (não há mocks/CI): exige .env preenchido e rede até o VPS.
 & C:\ambi\mcp-server\.venv\Scripts\python.exe -m erp.smoke_test
+
+# Smoke test do repositório NDC (Nata do Campo) — também bate no MySQL real.
+# Exige GRANT SELECT de `ambi_ro` em dw_amb e crm_natadocampo.
+& C:\ambi\mcp-server\.venv\Scripts\python.exe -m ndc.smoke_test
 
 # Rodar o MCP server em dev (foreground; lê mcp-server/.env)
 & C:\ambi\mcp-server\.venv\Scripts\python.exe servidor.py

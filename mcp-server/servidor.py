@@ -36,6 +36,7 @@ from starlette.requests import Request  # noqa: E402
 from starlette.responses import JSONResponse, Response  # noqa: E402
 
 import erp  # noqa: E402
+import ndc  # noqa: E402  (Nata do Campo — laticínio, schemas dw_amb/crm_natadocampo)
 import busca  # noqa: E402  (busca semantica no ChromaDB — Fase 2.5)
 
 logging.basicConfig(
@@ -581,6 +582,395 @@ def buscar_conhecimento(
             "resultados": [],
             "erro": "busca de conhecimento indisponível no momento",
         }
+
+
+# --- Tools NDC (Nata do Campo — laticínio) -----------------------------------
+# Universo SEPARADO do ERP: outra empresa, outros schemas (dw_amb e
+# crm_natadocampo), outros produtos (leite, iogurte, queijo). Nunca misturar
+# com as tools de ERP acima — não há chave em comum entre os dois modelos.
+@mcp.tool()
+@auditar
+def ndc_resumo_faturamento(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: Literal[
+        "mes", "ano", "semana", "dia", "produto", "cliente",
+        "agente", "uf", "municipio", "filial", "operacao", "tipo",
+    ] = "mes",
+    tipo: Literal["venda", "troca", "ambos"] = "venda",
+    cliente: Optional[str] = None,
+    produto: Optional[str] = None,
+    agente: Optional[str] = None,
+    uf: Optional[str] = None,
+    municipio: Optional[str] = None,
+    filial: Optional[str] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Faturamento da NATA DO CAMPO agregado: R$, volume e nº de notas.
+
+    USE PARA QUALQUER PERGUNTA SOBRE LEITE, IOGURTE, QUEIJO OU "NATA DO CAMPO"
+    (faturamento, vendas, volume, preço médio). É outra base, separada do ERP:
+    não use as tools de faturamento do ERP para essas perguntas.
+    `tipo`: 'venda' (padrão, operação FAT.TERCEIRO), 'troca' (FAT.REMESSA) ou
+    'ambos' (os dois conjuntos são disjuntos, não há dupla contagem).
+    Filtros por nome (`cliente`, `produto`, `agente`, `municipio`, `filial`) são
+    busca parcial — não precisa resolver código antes. `uf` é exato ('SP').
+    ATENÇÃO ao campo `unidades` da resposta: a base mistura LITRO, GRAMA e
+    QUILOGRAMA — se vier mais de uma unidade no grupo, `quantidade` e
+    `preco_medio` estão somando medidas diferentes e não devem ser reportados
+    como volume/preço; agrupe por 'produto' para separar.
+    """
+    linhas = ndc.resumo_faturamento(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        agrupar_por=agrupar_por,
+        tipo=tipo,
+        cliente=cliente,
+        produto=produto,
+        agente=agente,
+        uf=uf,
+        municipio=municipio,
+        filial=filial,
+        limite=_capar(limite),
+    )
+    return {
+        "total": len(linhas),
+        "agrupado_por": agrupar_por,
+        "tipo": tipo,
+        "faturamento": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def ndc_faturamento_detalhe(
+    data_inicio: date,
+    data_fim: date,
+    tipo: Literal["venda", "troca", "ambos"] = "venda",
+    cliente: Optional[str] = None,
+    produto: Optional[str] = None,
+    agente: Optional[str] = None,
+    uf: Optional[str] = None,
+    municipio: Optional[str] = None,
+    filial: Optional[str] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """Faturamento da NATA DO CAMPO nota a nota (linha = item de nota fiscal).
+
+    Use quando a pergunta pedir as notas em si ("quais notas", "detalhe do
+    faturamento do cliente X"); para totais prefira ndc_resumo_faturamento.
+    `tipo`: 'venda' (FAT.TERCEIRO), 'troca' (FAT.REMESSA) ou 'ambos'.
+    O campo `data` é a data real da nota (reconstruída de ano/mês/dia — a
+    coluna de data original da base é inválida e por isso não é devolvida).
+    `offset` pagina (some com `limite` para varrer além do teto por chamada).
+    """
+    linhas = ndc.faturamento_detalhe(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        tipo=tipo,
+        cliente=cliente,
+        produto=produto,
+        agente=agente,
+        uf=uf,
+        municipio=municipio,
+        filial=filial,
+        limite=_capar(limite),
+        offset=max(0, offset),
+    )
+    return {
+        "total": len(linhas),
+        "offset": max(0, offset),
+        "tipo": tipo,
+        "faturamento": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def ndc_resumo_pedidos(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: Literal[
+        "mes", "ano", "dia", "status", "cliente", "produto",
+        "vendedor", "uf", "cidade", "ramo", "tipo_nota",
+    ] = "mes",
+    status: Optional[str] = None,
+    apenas_pendentes: bool = False,
+    cliente: Optional[str] = None,
+    produto: Optional[str] = None,
+    vendedor: Optional[str] = None,
+    uf: Optional[str] = None,
+    cidade: Optional[str] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Pedidos da NATA DO CAMPO agregados: valor, volume e pendência.
+
+    Use para "pedidos de leite/iogurte", "quanto a NDC tem em carteira",
+    "quanto está pendente de entrega". `apenas_pendentes=True` restringe ao
+    status PENDENTE (pedido ainda não atendido). Status possíveis: PENDENTE,
+    ATENDIDO, 'EM DIGITAÇÃO'.
+    A base é de ITEM de pedido: `linhas` conta itens e `pedidos_distintos`
+    conta pedidos — use `pedidos_distintos` ao falar em "quantos pedidos".
+    """
+    linhas = ndc.resumo_pedidos(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        agrupar_por=agrupar_por,
+        status=status,
+        apenas_pendentes=apenas_pendentes,
+        cliente=cliente,
+        produto=produto,
+        vendedor=vendedor,
+        uf=uf,
+        cidade=cidade,
+        limite=_capar(limite),
+    )
+    return {
+        "total": len(linhas),
+        "agrupado_por": agrupar_por,
+        "pedidos": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def ndc_pedidos(
+    data_inicio: date,
+    data_fim: date,
+    status: Optional[str] = None,
+    apenas_pendentes: bool = False,
+    cliente: Optional[str] = None,
+    produto: Optional[str] = None,
+    vendedor: Optional[str] = None,
+    uf: Optional[str] = None,
+    cidade: Optional[str] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """Pedidos da NATA DO CAMPO item a item, emitidos no período.
+
+    Use quando a pergunta pedir os pedidos em si ("quais pedidos estão
+    pendentes", "o que o cliente X pediu"); para totais prefira
+    ndc_resumo_pedidos. Cada linha é um ITEM: o mesmo `seq_pedido` pode
+    aparecer várias vezes, uma por produto. `vol_pendente`/`vl_total_pendente`
+    são o que falta faturar. `offset` pagina.
+    """
+    linhas = ndc.pedidos(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        status=status,
+        apenas_pendentes=apenas_pendentes,
+        cliente=cliente,
+        produto=produto,
+        vendedor=vendedor,
+        uf=uf,
+        cidade=cidade,
+        limite=_capar(limite),
+        offset=max(0, offset),
+    )
+    return {"total": len(linhas), "offset": max(0, offset), "pedidos": _serializar(linhas)}
+
+
+@mcp.tool()
+@auditar
+def ndc_resumo_acoes(
+    origem: Literal["sdr", "vendedor"] = "sdr",
+    agrupar_por: Literal[
+        "tipo_acao", "status", "responsavel", "mes", "ano", "semana", "dia",
+        "alvo_tipo", "alvo_status", "uf", "cidade", "segmento",
+    ] = "tipo_acao",
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    tipo_acao: Optional[str] = None,
+    status: Optional[str] = None,
+    alvo_tipo: Optional[str] = None,
+    alvo_status: Optional[str] = None,
+    alvo: Optional[str] = None,
+    responsavel: Optional[str] = None,
+    uf: Optional[str] = None,
+    cidade: Optional[str] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Ações de prospecção do CRM da NATA DO CAMPO, agregadas.
+
+    Use para produtividade comercial da NDC: "quantas ligações o SDR fez",
+    "visitas do vendedor no mês", "leads tocados". `origem`: 'sdr' (ações do
+    pré-vendas) ou 'vendedor' (ações do vendedor/gerente) — são duas bases
+    distintas, escolha pela pergunta; sem período, cobre a base inteira.
+    Devolve por grupo: total, realizadas, pendentes, canceladas e
+    `alvos_distintos` (leads/clientes diferentes tocados).
+    tipo_acao: ligacao|visita|whatsapp|degustacao|triagem|outro.
+    status: REALIZADA|PENDENTE|CANCELADA. alvo_tipo: LEAD|CLIENTE.
+    """
+    linhas = ndc.resumo_acoes(
+        origem=origem,
+        agrupar_por=agrupar_por,
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        tipo_acao=tipo_acao,
+        status=status,
+        alvo_tipo=alvo_tipo,
+        alvo_status=alvo_status,
+        alvo=alvo,
+        responsavel=responsavel,
+        uf=uf,
+        cidade=cidade,
+        limite=_capar(limite),
+    )
+    return {
+        "total": len(linhas),
+        "origem": origem,
+        "agrupado_por": agrupar_por,
+        "acoes": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def ndc_acoes(
+    origem: Literal["sdr", "vendedor"] = "sdr",
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    tipo_acao: Optional[str] = None,
+    status: Optional[str] = None,
+    alvo_tipo: Optional[str] = None,
+    alvo_status: Optional[str] = None,
+    alvo: Optional[str] = None,
+    responsavel: Optional[str] = None,
+    uf: Optional[str] = None,
+    cidade: Optional[str] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """Ações de prospecção do CRM da NATA DO CAMPO, uma a uma (com observação).
+
+    Use quando a pergunta pedir as ações em si ("o que foi feito no lead X",
+    "agenda de visitas pendentes"); para contagens prefira ndc_resumo_acoes.
+    `origem`: 'sdr' ou 'vendedor'. `alvo` busca pelo nome do lead/cliente
+    (parcial). A `observacao` é texto livre do CRM, truncada em 500 caracteres.
+    Ações com status PENDENTE e data futura são compromissos agendados.
+    """
+    linhas = ndc.acoes(
+        origem=origem,
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        tipo_acao=tipo_acao,
+        status=status,
+        alvo_tipo=alvo_tipo,
+        alvo_status=alvo_status,
+        alvo=alvo,
+        responsavel=responsavel,
+        uf=uf,
+        cidade=cidade,
+        limite=_capar(limite),
+        offset=max(0, offset),
+    )
+    return {
+        "total": len(linhas),
+        "offset": max(0, offset),
+        "origem": origem,
+        "acoes": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def ndc_resumo_repasses(
+    agrupar_por: Literal[
+        "vendedor", "sdr", "mes", "ano", "semana", "dia", "etapa",
+        "segmento", "potencial", "origem", "uf", "cidade", "cliente_status",
+    ] = "vendedor",
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    sdr: Optional[str] = None,
+    vendedor: Optional[str] = None,
+    etapa: Optional[str] = None,
+    segmento: Optional[str] = None,
+    potencial: Optional[str] = None,
+    origem: Optional[str] = None,
+    uf: Optional[str] = None,
+    cidade: Optional[str] = None,
+    convertidos: Optional[bool] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Funil de repasse SDR -> vendedor da NATA DO CAMPO, agregado.
+
+    Use para "quantos leads o SDR repassou", "taxa de conversão do vendedor X",
+    "quanto a prospecção gerou de receita", "quanto tempo até o repasse".
+    Devolve por grupo: repasses, convertidos (leads que já compraram),
+    sem_pedido, taxa_conversao (%), dias_medio_ate_repasse,
+    acoes_medias_no_lead, pedidos e receita.
+    ATENÇÃO: `receita`/`pedidos` vêm do CRM da NDC, não do faturamento fiscal —
+    não confronte com ndc_resumo_faturamento nem some os dois.
+    Etapas do kanban: prospeccao, em_contato, proposta.
+    """
+    linhas = ndc.resumo_repasses(
+        agrupar_por=agrupar_por,
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        sdr=sdr,
+        vendedor=vendedor,
+        etapa=etapa,
+        segmento=segmento,
+        potencial=potencial,
+        origem=origem,
+        uf=uf,
+        cidade=cidade,
+        convertidos=convertidos,
+        limite=_capar(limite),
+    )
+    return {
+        "total": len(linhas),
+        "agrupado_por": agrupar_por,
+        "repasses": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def ndc_repasses(
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    sdr: Optional[str] = None,
+    vendedor: Optional[str] = None,
+    etapa: Optional[str] = None,
+    segmento: Optional[str] = None,
+    potencial: Optional[str] = None,
+    origem: Optional[str] = None,
+    uf: Optional[str] = None,
+    cidade: Optional[str] = None,
+    convertidos: Optional[bool] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """Leads repassados pelo SDR ao vendedor na NATA DO CAMPO, lead a lead.
+
+    Use quando a pergunta pedir os leads em si ("quais leads o SDR passou pro
+    Jean", "quem foi repassado e ainda não comprou"); para totais e taxa de
+    conversão prefira ndc_resumo_repasses.
+    `convertidos=True` traz só quem já gerou pedido; `convertidos=False` traz a
+    fila de follow-up (repassado, sem pedido até agora).
+    Cada linha traz `dias_ate_repasse` (velocidade do SDR), `acoes_no_lead`
+    (esforço antes do repasse), `etapa_kanban` (onde parou) e
+    `qtd_pedidos`/`total_pedidos` (conversão, medida pelo CRM).
+    """
+    linhas = ndc.repasses(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        sdr=sdr,
+        vendedor=vendedor,
+        etapa=etapa,
+        segmento=segmento,
+        potencial=potencial,
+        origem=origem,
+        uf=uf,
+        cidade=cidade,
+        convertidos=convertidos,
+        limite=_capar(limite),
+        offset=max(0, offset),
+    )
+    return {"total": len(linhas), "offset": max(0, offset), "repasses": _serializar(linhas)}
 
 
 # --- App / inicialização -----------------------------------------------------
