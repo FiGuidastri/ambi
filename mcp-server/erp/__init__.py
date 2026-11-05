@@ -11,6 +11,8 @@ from .repositorio import (
     carteira_resumo,
     cotacoes_abertas,
     cotacoes_periodo,
+    crm_acoes,
+    crm_resumo_acoes,
     faturamento_detalhe,
     listar_cotacoes,
     listar_faturamento,
@@ -44,4 +46,7 @@ __all__ = [
     # relatórios de carteira
     "carteira_resumo",
     "carteira_clientes",
+    # CRM de ações comerciais (vw_crm_acoes / _sdr / _vendedor)
+    "crm_acoes",
+    "crm_resumo_acoes",
 ]

@@ -1088,3 +1088,340 @@ def carteira_clientes(
     with obter_cursor() as cursor:
         cursor.execute(sql, params)
         return cursor.fetchall()
+
+
+# ---------------------------------------------------------------------------
+# CRM de ações comerciais (vw_crm_acoes / vw_crm_acoes_sdr / _vendedor)
+#
+# Três views do MESMO schema gold (wwgrup_lakehouse_gold), com o MESMO conjunto
+# de colunas — a base e dois recortes dela. Grão: uma linha por ação
+# (`acao_id` é único na base). Registram o esforço comercial (ligação, visita,
+# WhatsApp, proposta...) sobre clientes do ERP e sobre prospects.
+#
+# Equivalência dos recortes (verificada: diferença simétrica = 0 linhas):
+#     vw_crm_acoes_sdr       == vw_crm_acoes WHERE lancado_por_sdr = 1
+#     vw_crm_acoes_vendedor  == vw_crm_acoes WHERE vinculo_vendedor IS NOT NULL
+#
+# PEGADINHA CENTRAL: os dois recortes se SOBREPÕEM (uma ação lançada pelo SDR
+# sobre um cliente que tem vendedor está nas duas). Na base atual são 598 ações
+# = 154 (sdr) + 490 (vendedor) - 53 (nas duas) + 7 (em nenhuma das duas).
+# Nunca somar o total de 'sdr' com o de 'vendedor' — para totais use
+# escopo='todas'.
+#
+# Outras características confirmadas contra os dados:
+#   - `ano`/`mes` são consistentes com `data_acao` em 100% das linhas (ao
+#     contrário da coluna `registo` do NDC): pode-se agrupar por eles.
+#   - Há ações com `data_acao` NO FUTURO (agenda de compromissos): são as
+#     PENDENTE com data à frente. Consulta sem período inclui o futuro.
+#   - `atrasada` = 1 só ocorre com status PENDENTE (é a pendência vencida).
+#   - AUTOR != VENDEDOR. `autor_*` é quem registrou a ação no CRM;
+#     `nom_vendedor` é o vendedor a que a ação foi atribuída (via `acao`,
+#     `prospect` ou `carteira` — ver `vinculo_vendedor`). Podem divergir, e o
+#     autor pode ser nulo em ações antigas. Filtre pelo que a pergunta pedir.
+#   - `segmento` aqui é o segmento DO CLIENTE (com grafias inconsistentes:
+#     'SEMENTES'/'SEMENTE', 'Fertilizantes'), não o de dim_produtos — por isso
+#     o filtro é LIKE, não igualdade.
+#   - Chaves batem com as dimensões do ERP: `cod_cliente` == dim_clientes.
+#     sk_cliente e `cod_vendedor` == dim_vendedores.sk_vendedor (os nomes
+#     conferem em 100% dos pares). Logo buscar_cliente/buscar_vendedor
+#     resolvem os filtros por sk_*.
+#   - GRUPO_NEGOCIO NÃO se aplica: as views não têm coluna `negocio` nem
+#     produto. As funções abaixo deliberadamente ignoram essa env.
+# ---------------------------------------------------------------------------
+
+# Whitelist de views por escopo. São identificadores SQL (não parametrizáveis),
+# então só a CHAVE vem do chamador — o nome da view é literal fixo.
+_VIEWS_CRM_ACOES: dict[str, str] = {
+    "todas": "vw_crm_acoes",
+    "sdr": "vw_crm_acoes_sdr",
+    "vendedor": "vw_crm_acoes_vendedor",
+}
+
+# Grupos temporais: ordenam por grupo ASC (linha do tempo), não por volume.
+_TEMPORAIS_CRM = {"mes", "ano", "semana", "dia"}
+
+# Observação é texto livre digitado no CRM (até ~1300 chars na base) e vai
+# inteira para o contexto do modelo — cortar evita resposta inchada.
+_MAX_OBSERVACAO_CRM = 500
+
+
+def _view_crm_acoes(escopo: str) -> str:
+    """Valida `escopo` ('todas'|'sdr'|'vendedor') e devolve o nome da view."""
+    if escopo not in _VIEWS_CRM_ACOES:
+        raise ValueError(
+            f"escopo inválido: {escopo!r}. Opções: {sorted(_VIEWS_CRM_ACOES)}"
+        )
+    return _VIEWS_CRM_ACOES[escopo]
+
+
+def _like_crm(termo: str) -> str:
+    """Envolve o termo em % para busca parcial (a collation é case-insensitive)."""
+    return f"%{termo}%"
+
+
+def _where_crm_acoes(
+    data_inicio: Optional[date],
+    data_fim: Optional[date],
+    tipo_acao: Optional[str],
+    status: Optional[str],
+    apenas_atrasadas: bool,
+    cliente: Optional[str],
+    sk_cliente: Optional[int],
+    vendedor: Optional[str],
+    sk_vendedor: Optional[int],
+    autor: Optional[str],
+    perfil_autor: Optional[str],
+    origem_cliente: Optional[str],
+    status_cliente: Optional[str],
+    potencial: Optional[str],
+    segmento: Optional[str],
+    uf: Optional[str],
+    cidade: Optional[str],
+    nota_minima: Optional[int],
+) -> tuple[list[str], list[Any]]:
+    """Monta as cláusulas WHERE das views de ação do CRM (período por data_acao)."""
+    clausulas: list[str] = []
+    params: list[Any] = []
+
+    if data_inicio is not None:
+        clausulas.append("a.data_acao >= %s")
+        params.append(data_inicio)
+    if data_fim is not None:
+        clausulas.append("a.data_acao <= %s")
+        params.append(data_fim)
+    if tipo_acao:
+        clausulas.append("a.tipo_acao = %s")
+        params.append(tipo_acao)
+    if status:
+        clausulas.append("a.status = %s")
+        params.append(status)
+    if apenas_atrasadas:
+        clausulas.append("a.atrasada = 1")
+    if cliente:
+        clausulas.append("a.nom_cliente LIKE %s")
+        params.append(_like_crm(cliente))
+    if sk_cliente is not None:
+        clausulas.append("a.cod_cliente = %s")
+        params.append(int(sk_cliente))
+    if vendedor:
+        clausulas.append("a.nom_vendedor LIKE %s")
+        params.append(_like_crm(vendedor))
+    if sk_vendedor is not None:
+        # cod_vendedor é varchar na view (100% dos valores são numéricos);
+        # comparar como string evita coerção implícita do MySQL.
+        clausulas.append("a.cod_vendedor = %s")
+        params.append(str(int(sk_vendedor)))
+    if autor:
+        clausulas.append("a.autor_nome LIKE %s")
+        params.append(_like_crm(autor))
+    if perfil_autor:
+        clausulas.append("a.autor_perfil = %s")
+        params.append(perfil_autor)
+    if origem_cliente:
+        clausulas.append("a.origem_cliente = %s")
+        params.append(origem_cliente)
+    if status_cliente:
+        clausulas.append("a.status_cliente = %s")
+        params.append(status_cliente)
+    if potencial:
+        clausulas.append("a.potencial_cliente LIKE %s")
+        params.append(_like_crm(potencial))
+    if segmento:
+        # Segmento DO CLIENTE, com grafias inconsistentes na base -> LIKE.
+        clausulas.append("a.segmento LIKE %s")
+        params.append(_like_crm(segmento))
+    if uf:
+        clausulas.append("a.uf = %s")
+        params.append(uf)
+    if cidade:
+        clausulas.append("a.cidade LIKE %s")
+        params.append(_like_crm(cidade))
+    if nota_minima is not None:
+        clausulas.append("a.nota_efetividade >= %s")
+        params.append(int(nota_minima))
+
+    # WHERE vazio quebraria a query; 1=1 mantém a montagem uniforme.
+    return clausulas or ["1 = 1"], params
+
+
+def crm_acoes(
+    escopo: str = "todas",
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    tipo_acao: Optional[str] = None,
+    status: Optional[str] = None,
+    apenas_atrasadas: bool = False,
+    cliente: Optional[str] = None,
+    sk_cliente: Optional[int] = None,
+    vendedor: Optional[str] = None,
+    sk_vendedor: Optional[int] = None,
+    autor: Optional[str] = None,
+    perfil_autor: Optional[str] = None,
+    origem_cliente: Optional[str] = None,
+    status_cliente: Optional[str] = None,
+    potencial: Optional[str] = None,
+    segmento: Optional[str] = None,
+    uf: Optional[str] = None,
+    cidade: Optional[str] = None,
+    nota_minima: Optional[int] = None,
+    limite: int = LIMITE_PADRAO,
+    offset: int = 0,
+) -> list[dict]:
+    """Ações do CRM comercial, uma a uma (com a observação do vendedor/SDR).
+
+    `escopo`: 'todas' (vw_crm_acoes), 'sdr' (lançadas pelo pré-vendas) ou
+    'vendedor' (com vendedor atribuído). Os dois recortes se sobrepõem — ver
+    a nota da seção. Período por `data_acao`; sem período, inclui as ações
+    AGENDADAS no futuro. `apenas_atrasadas` traz só pendências vencidas.
+    tipo_acao: ligacao|whatsapp|visita|proposta|followup|email|reuniao|outro.
+    status: REALIZADA|PENDENTE. `observacao` vem truncada.
+    """
+    view = _view_crm_acoes(escopo)
+    clausulas, params = _where_crm_acoes(
+        data_inicio, data_fim, tipo_acao, status, apenas_atrasadas,
+        cliente, sk_cliente, vendedor, sk_vendedor, autor, perfil_autor,
+        origem_cliente, status_cliente, potencial, segmento, uf, cidade,
+        nota_minima,
+    )
+    params.extend([limite, max(0, int(offset))])
+
+    sql = f"""
+        SELECT
+            a.acao_id,
+            a.data_acao,
+            a.semana_inicio,
+            a.tipo_acao,
+            a.tipo_acao_label,
+            a.status,
+            a.atrasada,
+            a.nota_efetividade,
+            a.nota_efetividade_label,
+            a.origem_cliente,
+            a.cod_cliente                   AS sk_cliente,
+            a.prospect_id,
+            a.nom_cliente,
+            a.segmento                      AS segmento_cliente,
+            a.cidade,
+            a.uf,
+            a.status_cliente,
+            a.potencial_cliente,
+            a.dias_desde_ultimo,
+            a.faturamento_24m,
+            a.prospect_status,
+            a.vinculo_vendedor,
+            -- varchar na view, sempre numérico: devolve inteiro para
+            -- casar com o sk_vendedor das demais tools do ERP.
+            CAST(a.cod_vendedor AS SIGNED)  AS sk_vendedor,
+            a.nom_vendedor,
+            a.nom_vendedor_carteira,
+            a.autor_nome,
+            a.autor_perfil,
+            a.lancado_por_sdr,
+            a.criado_em,
+            LEFT(a.observacao, {_MAX_OBSERVACAO_CRM}) AS observacao
+        FROM {view} a
+        WHERE {' AND '.join(clausulas)}
+        ORDER BY a.data_acao DESC, a.acao_id DESC
+        LIMIT %s OFFSET %s
+    """
+    with obter_cursor() as cursor:
+        cursor.execute(sql, params)
+        return cursor.fetchall()
+
+
+# Whitelist de agrupamentos do resumo de ações do CRM. As expressões são
+# literais fixas (NUNCA input do chamador) — só a CHAVE é validada.
+_GRUPOS_CRM_ACOES: dict[str, str] = {
+    "mes": "CONCAT(a.ano,'-',LPAD(a.mes,2,'0'))",
+    "ano": "a.ano",
+    "semana": "a.semana_inicio",
+    "dia": "a.data_acao",
+    "tipo_acao": "a.tipo_acao_label",
+    "status": "a.status",
+    "vendedor": "a.nom_vendedor",
+    "autor": "a.autor_nome",
+    "perfil_autor": "a.autor_perfil",
+    "vinculo": "a.vinculo_vendedor",
+    "cliente": "a.nom_cliente",
+    "origem_cliente": "a.origem_cliente",
+    "status_cliente": "a.status_cliente",
+    "potencial": "a.potencial_cliente",
+    "segmento": "a.segmento",
+    "uf": "a.uf",
+    "cidade": "a.cidade",
+    "nota": "a.nota_efetividade_label",
+}
+
+
+def crm_resumo_acoes(
+    escopo: str = "todas",
+    agrupar_por: str = "tipo_acao",
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    tipo_acao: Optional[str] = None,
+    status: Optional[str] = None,
+    apenas_atrasadas: bool = False,
+    cliente: Optional[str] = None,
+    sk_cliente: Optional[int] = None,
+    vendedor: Optional[str] = None,
+    sk_vendedor: Optional[int] = None,
+    autor: Optional[str] = None,
+    perfil_autor: Optional[str] = None,
+    origem_cliente: Optional[str] = None,
+    status_cliente: Optional[str] = None,
+    potencial: Optional[str] = None,
+    segmento: Optional[str] = None,
+    uf: Optional[str] = None,
+    cidade: Optional[str] = None,
+    nota_minima: Optional[int] = None,
+    limite: int = LIMITE_PADRAO,
+) -> list[dict]:
+    """Ações do CRM comercial agregadas: produtividade e quebra por status.
+
+    Devolve por grupo: total, realizadas, pendentes, atrasadas, agendadas (data
+    futura), `alvos_distintos` (clientes/prospects diferentes tocados), nota
+    média de efetividade e a primeira/última ação do grupo. `escopo` e demais
+    filtros são idênticos aos de `crm_acoes`.
+    """
+    view = _view_crm_acoes(escopo)
+    if agrupar_por not in _GRUPOS_CRM_ACOES:
+        raise ValueError(
+            f"agrupar_por inválido: {agrupar_por!r}. "
+            f"Opções: {sorted(_GRUPOS_CRM_ACOES)}"
+        )
+    col_grupo = _GRUPOS_CRM_ACOES[agrupar_por]
+
+    clausulas, params = _where_crm_acoes(
+        data_inicio, data_fim, tipo_acao, status, apenas_atrasadas,
+        cliente, sk_cliente, vendedor, sk_vendedor, autor, perfil_autor,
+        origem_cliente, status_cliente, potencial, segmento, uf, cidade,
+        nota_minima,
+    )
+    ordem = "grupo ASC" if agrupar_por in _TEMPORAIS_CRM else "total DESC"
+    params.append(limite)
+
+    # O "alvo" da ação é um cliente do ERP OU um prospect: a identidade
+    # distinta combina a origem com a chave correspondente.
+    sql = f"""
+        SELECT
+            {col_grupo}                                       AS grupo,
+            COUNT(*)                                          AS total,
+            CAST(SUM(a.status = 'REALIZADA') AS SIGNED)       AS realizadas,
+            CAST(SUM(a.status = 'PENDENTE') AS SIGNED)        AS pendentes,
+            CAST(SUM(a.atrasada = 1) AS SIGNED)               AS atrasadas,
+            CAST(SUM(a.data_acao > CURDATE()) AS SIGNED)      AS agendadas,
+            COUNT(DISTINCT CONCAT(a.origem_cliente, ':',
+                  COALESCE(a.cod_cliente, a.prospect_id)))    AS alvos_distintos,
+            CAST(COUNT(a.nota_efetividade) AS SIGNED)         AS com_nota,
+            ROUND(AVG(a.nota_efetividade), 2)                 AS nota_media,
+            MIN(a.data_acao)                                  AS primeira_acao,
+            MAX(a.data_acao)                                  AS ultima_acao
+        FROM {view} a
+        WHERE {' AND '.join(clausulas)}
+        GROUP BY grupo
+        ORDER BY {ordem}
+        LIMIT %s
+    """
+    with obter_cursor() as cursor:
+        cursor.execute(sql, params)
+        return cursor.fetchall()

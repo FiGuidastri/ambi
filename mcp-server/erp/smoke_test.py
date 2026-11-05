@@ -12,10 +12,13 @@ from erp import (
     amostras_pedidos,
     buscar_cliente_por_nome,
     buscar_produto_por_nome,
+    buscar_vendedor_por_nome,
     carteira_clientes,
     carteira_resumo,
     cotacoes_abertas,
     cotacoes_periodo,
+    crm_acoes,
+    crm_resumo_acoes,
     faturamento_detalhe,
     listar_cotacoes,
     listar_faturamento,
@@ -150,6 +153,43 @@ def main() -> None:
     for f in faturamento_detalhe(ANO_INI, ANO_FIM, segmento="SEMENTES", limite=2):
         print(f"   NF {f['numero_nota']} | {f['produto']} | qtd {f['quantidade']} | "
               f"R$ {f['vlr_faturado']}")
+
+    # --- CRM de ações comerciais (vw_crm_acoes / _sdr / _vendedor) ----------
+    print("\n23. CRM — ações por tipo, escopo 'todas' (top 5):")
+    for r in crm_resumo_acoes(escopo="todas", agrupar_por="tipo_acao", limite=5):
+        print(f"   {str(r['grupo'])[:14]:<14} total={r['total']} real={r['realizadas']} "
+              f"pend={r['pendentes']} atras={r['atrasadas']} alvos={r['alvos_distintos']}")
+
+    print("\n24. CRM — sdr + vendedor SE SOBREPÕEM (não somar; use 'todas'):")
+    tot = {e: sum(r["total"] for r in crm_resumo_acoes(escopo=e, agrupar_por="ano", limite=20))
+           for e in ("todas", "sdr", "vendedor")}
+    print(f"   todas={tot['todas']}  sdr={tot['sdr']}  vendedor={tot['vendedor']}  "
+          f"(sdr+vendedor={tot['sdr'] + tot['vendedor']} > todas)")
+    assert tot["todas"] >= max(tot["sdr"], tot["vendedor"]), "escopo 'todas' deveria ser o maior"
+
+    print("\n25. CRM — ações por vendedor, escopo 'vendedor' (top 5):")
+    for r in crm_resumo_acoes(escopo="vendedor", agrupar_por="vendedor", limite=5):
+        print(f"   {str(r['grupo'])[:26]:<26} total={r['total']} "
+              f"alvos={r['alvos_distintos']} nota_media={r['nota_media']}")
+
+    print("\n26. CRM — ações atrasadas, uma a uma (top 3):")
+    for a in crm_acoes(apenas_atrasadas=True, limite=3):
+        print(f"   #{a['acao_id']} | {a['data_acao']} | {a['tipo_acao']} | "
+              f"{str(a['nom_cliente'])[:26]} | vend={str(a['nom_vendedor'])[:18]}")
+
+    print("\n27. CRM — filtro por sk_vendedor (chave bate com dim_vendedores):")
+    topo_crm = crm_resumo_acoes(escopo="vendedor", agrupar_por="vendedor", limite=1)
+    if topo_crm:
+        vends = buscar_vendedor_por_nome(str(topo_crm[0]["grupo"])[:18], limite=1)
+        if vends:
+            sk_v = vends[0]["sk_vendedor"]
+            n = len(crm_acoes(sk_vendedor=sk_v, limite=5))
+            print(f"   {vends[0]['nome_vendedor']} (sk={sk_v}) -> {n} ação(ões) na amostra")
+
+    print("\n28. CRM — paginação (offset) não repete ações:")
+    a1 = [a["acao_id"] for a in crm_acoes(limite=3, offset=0)]
+    a2 = [a["acao_id"] for a in crm_acoes(limite=3, offset=3)]
+    print(f"   pág1={a1}  pág2={a2}  sobreposição={set(a1) & set(a2)}")
 
     print("\nSmoke test concluído com sucesso.")
 

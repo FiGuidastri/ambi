@@ -543,6 +543,157 @@ def carteira_clientes(
     return {"total": len(linhas), "status": status, "clientes": _serializar(linhas)}
 
 
+# --- Tools do CRM de ações comerciais (esforço/produtividade) ----------------
+# Views vw_crm_acoes / _sdr / _vendedor, do MESMO schema gold do ERP: registram
+# o que a equipe FEZ (ligou, visitou, propôs) — complemento das tools de
+# cotação/pedido/faturamento, que registram o que foi VENDIDO. Os recortes
+# 'sdr' e 'vendedor' se sobrepõem; somar os dois conta ações em duplicidade.
+@mcp.tool()
+@auditar
+def crm_resumo_acoes(
+    escopo: Literal["todas", "sdr", "vendedor"] = "todas",
+    agrupar_por: Literal[
+        "tipo_acao", "status", "vendedor", "autor", "perfil_autor", "vinculo",
+        "cliente", "origem_cliente", "status_cliente", "potencial", "segmento",
+        "uf", "cidade", "nota", "mes", "ano", "semana", "dia",
+    ] = "tipo_acao",
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    tipo_acao: Optional[str] = None,
+    status: Optional[str] = None,
+    apenas_atrasadas: bool = False,
+    cliente: Optional[str] = None,
+    sk_cliente: Optional[int] = None,
+    vendedor: Optional[str] = None,
+    sk_vendedor: Optional[int] = None,
+    autor: Optional[str] = None,
+    perfil_autor: Optional[str] = None,
+    origem_cliente: Optional[str] = None,
+    status_cliente: Optional[str] = None,
+    potencial: Optional[str] = None,
+    segmento: Optional[str] = None,
+    uf: Optional[str] = None,
+    cidade: Optional[str] = None,
+    nota_minima: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Ações do CRM comercial agregadas: produtividade da equipe (esforço).
+
+    Use para "quantas visitas/ligações o vendedor X fez", "ações por mês",
+    "follow-ups atrasados", "efetividade das ações". É o ESFORÇO comercial —
+    para o resultado (R$) use resumo_pedidos/resumo_faturamento.
+    Por grupo devolve: total, realizadas, pendentes, atrasadas, agendadas (data
+    futura), alvos_distintos (clientes/prospects tocados) e nota_media (0 a 5).
+    `escopo`: 'todas' (padrão), 'sdr' (só o pré-vendas) ou 'vendedor' (só com
+    vendedor atribuído). ATENÇÃO: 'sdr' e 'vendedor' se SOBREPÕEM — nunca some
+    os dois; para o total use 'todas'.
+    `autor` = quem registrou a ação; `vendedor` = a quem a ação é atribuída
+    (podem ser pessoas diferentes). perfil_autor: sdr|vendedor|gerente|
+    assistente|diretoria. tipo_acao: ligacao|whatsapp|visita|proposta|followup|
+    email|reuniao|outro. status: REALIZADA|PENDENTE. origem_cliente:
+    ERP|PROSPECT. status_cliente: ATIVO|RISCO|NOVO. `segmento` é o segmento DO
+    CLIENTE (busca parcial). `sk_cliente`/`sk_vendedor` aceitam as chaves de
+    buscar_cliente/buscar_vendedor.
+    """
+    linhas = erp.crm_resumo_acoes(
+        escopo=escopo,
+        agrupar_por=agrupar_por,
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        tipo_acao=tipo_acao,
+        status=status,
+        apenas_atrasadas=apenas_atrasadas,
+        cliente=cliente,
+        sk_cliente=sk_cliente,
+        vendedor=vendedor,
+        sk_vendedor=sk_vendedor,
+        autor=autor,
+        perfil_autor=perfil_autor,
+        origem_cliente=origem_cliente,
+        status_cliente=status_cliente,
+        potencial=potencial,
+        segmento=segmento,
+        uf=uf,
+        cidade=cidade,
+        nota_minima=nota_minima,
+        limite=_capar(limite),
+    )
+    return {
+        "total": len(linhas),
+        "escopo": escopo,
+        "agrupado_por": agrupar_por,
+        "acoes": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def crm_acoes(
+    escopo: Literal["todas", "sdr", "vendedor"] = "todas",
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    tipo_acao: Optional[str] = None,
+    status: Optional[str] = None,
+    apenas_atrasadas: bool = False,
+    cliente: Optional[str] = None,
+    sk_cliente: Optional[int] = None,
+    vendedor: Optional[str] = None,
+    sk_vendedor: Optional[int] = None,
+    autor: Optional[str] = None,
+    perfil_autor: Optional[str] = None,
+    origem_cliente: Optional[str] = None,
+    status_cliente: Optional[str] = None,
+    potencial: Optional[str] = None,
+    segmento: Optional[str] = None,
+    uf: Optional[str] = None,
+    cidade: Optional[str] = None,
+    nota_minima: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """Ações do CRM comercial uma a uma, com a observação escrita pela equipe.
+
+    Use quando a pergunta pedir as ações em si: "o que foi feito no cliente X",
+    "quais follow-ups estão atrasados", "agenda de visitas da semana". Para
+    contagens prefira crm_resumo_acoes.
+    Sem período informado, inclui as ações AGENDADAS no futuro (PENDENTE com
+    data à frente). `apenas_atrasadas=True` traz só as pendências vencidas.
+    Cada linha traz o alvo (cliente do ERP ou prospect), o vendedor atribuído,
+    o autor do registro, a nota de efetividade e a `observacao` (texto livre,
+    truncada em 500 caracteres). `offset` pagina (some com `limite`).
+    Mesmo `escopo` e mesmos filtros de crm_resumo_acoes.
+    """
+    linhas = erp.crm_acoes(
+        escopo=escopo,
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        tipo_acao=tipo_acao,
+        status=status,
+        apenas_atrasadas=apenas_atrasadas,
+        cliente=cliente,
+        sk_cliente=sk_cliente,
+        vendedor=vendedor,
+        sk_vendedor=sk_vendedor,
+        autor=autor,
+        perfil_autor=perfil_autor,
+        origem_cliente=origem_cliente,
+        status_cliente=status_cliente,
+        potencial=potencial,
+        segmento=segmento,
+        uf=uf,
+        cidade=cidade,
+        nota_minima=nota_minima,
+        limite=_capar(limite),
+        offset=max(0, offset),
+    )
+    return {
+        "total": len(linhas),
+        "offset": max(0, offset),
+        "escopo": escopo,
+        "acoes": _serializar(linhas),
+    }
+
+
 @mcp.tool()
 @auditar
 def buscar_conhecimento(
