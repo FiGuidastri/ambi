@@ -39,9 +39,10 @@ Campos de margem/comissão/tributos (gold desde 05/11/2026, ETL c1c2eae):
       é só bruto − IPI. `vlr_total_tributos` = ICMS + ICMS-ST + IPI + PIS +
       COFINS. `faixa_comissao` NÃO é exposta: o ERP devolve sempre
       '0.000 / 0.000'.
-    - Percentuais dos resumos são PONDERADOS (soma ÷ soma), com o denominador
-      restrito às linhas em que o numerador existe — média simples de pct_*
-      por linha distorce.
+    - Percentuais dos resumos são PONDERADOS (soma ÷ soma) — média simples de
+      pct_* por linha distorce. Nulo tem sentido diferente por campo: margem
+      nula = custo desconhecido (a linha sai do denominador); `qtd_faturada`
+      nula = nada faturado ainda (sempre com pendente = pedido; conta como 0).
 
 Estas são as consultas-BASE (genéricas, com filtros opcionais). As tools
 especializadas do MCP (cotacoes_abertas, pedidos_periodo, resumo_faturamento)
@@ -784,9 +785,8 @@ def resumo_pedidos(
             ROUND(SUM(f.vlr_total_margem_liquida)
                   / NULLIF(SUM(CASE WHEN f.vlr_total_margem_liquida IS NOT NULL
                                     THEN f.vlr_total_pedido END), 0), 4) AS pct_margem_liquida,
-            ROUND(SUM(f.qtd_faturada)
-                  / NULLIF(SUM(CASE WHEN f.qtd_faturada IS NOT NULL
-                                    THEN f.qtd_pedido END), 0), 4)       AS pct_atendimento
+            ROUND(SUM(COALESCE(f.qtd_faturada, 0))
+                  / NULLIF(SUM(f.qtd_pedido), 0), 4)                     AS pct_atendimento
         FROM fato_pedidos f
         {joins_sql}
         WHERE {' AND '.join(clausulas)}

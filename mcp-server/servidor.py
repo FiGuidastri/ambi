@@ -426,6 +426,8 @@ def resumo_pedidos(
     que têm comissão cadastrada. `pct_margem_liquida` e `pct_atendimento` são
     PONDERADOS (soma ÷ soma) e vêm em FRAÇÃO (0.17 = 17%) — para recortes
     maiores, recalcule a partir dos totais, nunca faça média simples dos pct.
+    `pct_atendimento` = qtd faturada ÷ qtd pedida (linha sem faturamento conta
+    como 0).
     """
     linhas = erp.resumo_pedidos(
         data_inicio=data_inicio,

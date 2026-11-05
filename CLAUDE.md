@@ -122,9 +122,11 @@ resumo de pedidos, cotações e faturamento. Pegadinhas:
 - **Receita líquida é `vlr_receita_liquida`**, não `vlr_faturado` (= bruto −
   IPI). `vlr_total_tributos` = ICMS + ICMS-ST (`vlr_icms_subst`) + IPI + PIS +
   COFINS e fecha com a soma das parcelas; receita líquida = bruto − tributos.
-- **Percentuais dos resumos são ponderados** (soma ÷ soma), com o denominador
-  restrito às linhas em que o numerador não é nulo (ex.: `pct_atendimento` só
-  onde há `qtd_faturada`). Margem pode ser **negativa** (`pct_mc` até −1,24) e
+- **Percentuais dos resumos são ponderados** (soma ÷ soma). O nulo muda de
+  sentido por campo: margem nula = custo desconhecido (sai do denominador);
+  `qtd_faturada` nula = nada faturado (em 100% dos casos pendente = pedido),
+  então conta como **0** — excluí-la inflava o atendimento (Everton out/2026:
+  70% em vez de 1,4%). Margem pode ser **negativa** (`pct_mc` até −1,24) e
   `pct_atendimento` pode passar de 1.
 - `percentual_comissao` da nota: comissão da nota ou, na falta, a do pedido de
   origem; nulo sem nenhuma das duas. `total_comissao` (pedidos) =

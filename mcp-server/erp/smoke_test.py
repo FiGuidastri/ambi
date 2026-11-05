@@ -288,8 +288,20 @@ def _secao_margem() -> None:
             "WHERE vlr_total_pendente = 0 AND vlr_total_margem <> 0"
         )
         n = cur.fetchone()["n"]
+        # Premissa do pct_atendimento (COALESCE 0): qtd_faturada nula
+        # significa "nada faturado", nunca faturamento parcial desconhecido.
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM fato_pedidos "
+            "WHERE qtd_faturada IS NULL AND qtd_pendente <> qtd_pedido"
+        )
+        n_parcial = cur.fetchone()["n"]
     assert n > 0, "nenhum pedido atendido com margem: a gold ainda está na regra antiga"
     print(f"   regra nova na gold: {n} pedidos atendidos com margem <> 0")
+    assert n_parcial == 0, (
+        f"{n_parcial} linhas com qtd_faturada nula e faturamento parcial: "
+        "rever o COALESCE(qtd_faturada, 0) do pct_atendimento"
+    )
+    print("   qtd_faturada nula = nada faturado (premissa do pct_atendimento) ok")
 
 
 if __name__ == "__main__":
