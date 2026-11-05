@@ -23,12 +23,13 @@ VM Windows Server 2022 (16 GB RAM, sem GPU)  — C:\ambi
 ├── agente-arquivos/   Python + watchdog              (serviço NSSM)
 ├── pipeline/          FastAPI, porta 8010            (serviço NSSM)
 ├── mcp-server/        FastAPI + MCP SDK, porta 8011  (serviço NSSM)
-├── chromadb/          ChromaDB servidor, porta 8012  (serviço NSSM: ambi-chromadb)
+├── chromadb/          ChromaDB servidor, porta 8012  (serviço NSSM: ambi-chromadb; escuta SÓ em ::1)
+├── tunel/             túnel SSH reverso p/ o VPS     (serviço NSSM: ambi-tunel)
 ├── logs/              logs rotativos de todos os serviços
 ├── sessions/          sessão Baileys persistente (fora dos dirs de instalação)
 └── nssm/              nssm.exe
 
-Ollama server          CPU-only, porta 11434          (serviço próprio)
+Ollama server          CPU-only, 127.0.0.1:11434      (serviço NSSM: ambi-ollama)
 ├── bge-m3             embeddings (dim 1024, cosseno)
 └── llama3.1:8b        resumos, classificação, alertas
 
@@ -43,8 +44,9 @@ VPS Hostgator (grupoamb.app.br)
 
 > **Fase 1 (ERP → Claude Cowork) ENTREGUE em 11/06/2026** e em produção: diretor
 > consulta o ERP em linguagem natural via conector MCP. Endurecimento de
-> segurança aplicado (ver [docs/seguranca.md](docs/seguranca.md)). Próximo:
-> Fase 2 (pipeline de ingestão) — ver [BACKLOG.md](BACKLOG.md).
+> segurança aplicado (ver [docs/seguranca.md](docs/seguranca.md)). Fase 2 em
+> andamento: 2.1 (pipeline), 2.4 (WhatsApp) e 2.5 (busca) em produção; próximo
+> 2.3 (e-mail), depois 2.2 (arquivos) — ver [BACKLOG.md](BACKLOG.md).
 
 - [x] Estrutura de diretórios `C:\ambi\*`
 - [x] Python 3.11.9 (em `C:\Program Files\Python311`, via `py -3.11`) — coexiste com 3.13 default
@@ -56,15 +58,17 @@ VPS Hostgator (grupoamb.app.br)
 - [x] Conexão MySQL validada de ponta a ponta (TCP + login + leitura)
 - [x] Schema da camada gold mapeado (22 tabelas, modelo dimensional)
 - [x] Camada erp/ (repositório base) — consultas parametrizadas validadas, smoke test passando
-- [x] MCP server (22 tools: 13 ERP + 8 NDC + 1 busca semântica, porta 8011, serviço NSSM `ambi-mcp-server`, bearer obrigatório)
+- [x] MCP server (24 tools: 15 ERP + 8 NDC + 1 busca semântica, porta 8011, serviço NSSM `ambi-mcp-server`, bearer obrigatório)
 - [x] Acesso externo: túnel reverso SSH p/ VPS + `mcp.grupoamb.app.br` (serviço `ambi-tunel`; ver docs/acesso-externo.md)
 - [x] IP fixo da VM — não é mais necessário (túnel é outbound)
-- [x] Conector Claude Cowork vinculado (14 tools descobertas; **re-sincronizar para ver as 8 `ndc_*`**)
+- [x] Conector Claude Cowork vinculado e sincronizado (as 24 tools aparecem — conferido em 05/11/2026).
+  Tool nova/renomeada só aparece após restart do `ambi-mcp-server` **e** re-sincronizar o conector
 - [x] Pipeline de ingestão (Fase 2.1) — porta 8010, `/ingest` `/health` `/stats`,
   chunking, dedup SHA-256, embeddings bge-m3 → ChromaDB; **serviço NSSM `ambi-pipeline` Running** (auto-start)
 - [x] Agente de WhatsApp (Fase 2.4) — **serviço `ambi-whatsapp` Running (Automatic), em produção (22/06)**:
   pareado, capturando grupos reais e ingerindo no pipeline; busca semântica recupera (Node/Baileys 7.x,
-  escopo `WHATSAPP_ESCOPO`=grupos|privado|todos, janela de conversa crash-safe, backlog de downtime via `type:'append'`) — ver [docs/runbook-whatsapp.md](docs/runbook-whatsapp.md)
+  escopo `WHATSAPP_ESCOPO`=grupos|privado|todos, janela de conversa crash-safe, backlog de downtime via `type:'append'`,
+  backfill sob demanda p/ downtime longo em `src/backfill.js` — desligado por padrão) — ver [docs/runbook-whatsapp.md](docs/runbook-whatsapp.md)
 - [x] Tool MCP de busca semântica (Fase 2.5) — `buscar_conhecimento` (via `busca.py`, ChromaDB)
 - [ ] Agentes e-mail (Fase 2.3) e arquivos (Fase 2.2 — por último)
 
@@ -99,14 +103,56 @@ dim_filial (11), dim_calendario.
 INDUSTRIA/SEMENTES/FERTILIZANTES/AÇUCAR/CAFÉ) é diferente de
 `dim_clientes.segmento` (segmento do cliente) — os relatórios usam o do produto.
 
-Há também um CRM transacional (crm_kanban, crm_acoes, crm_recomendacoes,
-agenda_comercial, usuarios) que NÃO faz parte do escopo do agente ERP fase 1
-— decisão: sincronizar apenas fato_* + dim_*.
+As tabelas transacionais do CRM (crm_kanban, crm_acoes, crm_recomendacoes,
+agenda_comercial, usuarios) continuam FORA do escopo — o agente lê o CRM só
+pelas três views gold documentadas abaixo.
+
+### CRM de ações comerciais (3 views do mesmo schema gold)
+
+Registram o **esforço** comercial (ligação, visita, WhatsApp, proposta) sobre
+clientes do ERP e sobre prospects — complemento das fato_*, que registram o
+**resultado**. Grão: uma linha por ação (`acao_id` único). Mesmas colunas nas
+três; as duas últimas são recortes da primeira (equivalência verificada,
+diferença simétrica = 0 linhas):
+
+| View                    | Linhas | Equivale a                                        |
+|-------------------------|--------|---------------------------------------------------|
+| `vw_crm_acoes`          | 598    | base (todas)                                      |
+| `vw_crm_acoes_sdr`      | 154    | `vw_crm_acoes WHERE lancado_por_sdr = 1`          |
+| `vw_crm_acoes_vendedor` | 490    | `vw_crm_acoes WHERE vinculo_vendedor IS NOT NULL` |
+
+Tools: `crm_resumo_acoes` (agregado) e `crm_acoes` (ação a ação), ambas com o
+param `escopo`: todas|sdr|vendedor. Código em `erp/repositorio.py`.
+
+**Pegadinhas (confirmadas contra os dados):**
+- **`sdr` e `vendedor` se SOBREPÕEM**: 598 = 154 + 490 − 53 (nas duas) + 7 (em
+  nenhuma). Nunca somar os dois escopos; para totais use `escopo='todas'`.
+- **Há ações com `data_acao` no FUTURO** (agenda de compromissos: PENDENTE com
+  data à frente). Consulta sem período inclui o futuro — por isso o resumo
+  devolve `agendadas` separado. `atrasada=1` só ocorre em PENDENTE.
+- **AUTOR ≠ VENDEDOR**: `autor_nome` é quem registrou a ação no CRM;
+  `nom_vendedor` é a quem a ação está atribuída (via `vinculo_vendedor`:
+  acao|prospect|carteira). Divergem, e o autor é nulo em ações antigas.
+- **`segmento` aqui é o do CLIENTE**, com grafias inconsistentes
+  ('SEMENTES'/'SEMENTE', 'Fertilizantes') — o filtro é `LIKE`, não igualdade.
+- **As chaves batem com as dimensões do ERP**: `cod_cliente` ==
+  `dim_clientes.sk_cliente` e `cod_vendedor` (varchar) ==
+  `dim_vendedores.sk_vendedor` (os nomes conferem em 100% dos pares). Logo
+  `buscar_cliente`/`buscar_vendedor` resolvem os filtros `sk_*` — é a única
+  fonte de CRM que cruza com o ERP (o CRM do NDC não cruza).
+- **`GRUPO_NEGOCIO` não se aplica** (as views não têm `negocio` nem produto);
+  `ano`/`mes` são consistentes com `data_acao` em 100% das linhas.
+- `plano_id` é sempre nulo e `origem_registro` sempre 'MANUAL' na base atual —
+  por isso não viraram filtro.
 
 ## Decisão de arquitetura ERP
 
-**Não espelhar o ERP localmente.** A camada gold já é destino de um ETL; o
-volume é baixo (máx 14k linhas). O MCP server consulta o MySQL direto, sob
+**Não espelhar o ERP localmente.** A camada gold já é destino de um ETL — o
+repo separado `C:\ETL\lakehouse_tracking` (Oracle → bronze/silver em Parquet
+local → gold no MySQL `wwgrup_lakehouse_gold`; tem CLAUDE.md próprio). Mudança
+de schema, classificação ou regra na gold nasce lá; o AMBI só lê. As views NDC
+(`dw_amb`) vêm de outro repo, `C:\projetos\dw-amb` (coletores NSSM `coletor-*`
+→ `bronze_*` → views `gold_*`). O volume é baixo (máx 14k linhas). O MCP server consulta o MySQL direto, sob
 demanda, via consultas parametrizadas. Sem cópia local, sem cache a invalidar.
 O `erp/` é uma camada de repositório (funções de consulta tipadas) que o MCP
 server importa.
@@ -129,9 +175,8 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
   validada contra o dict whitelist `_GRUPOS_FATURAMENTO` (as expressões SQL são
   literais fixas, nunca input).
 - `servidor.py` — FastMCP em transport **streamable-http**. Importa o pacote
-  `erp` (+ `ndc` p/ o laticínio, + `busca` p/ a semântica) e expõe **22 tools**. Não fala
-  com nenhum
-  modelo nem usa chave Anthropic. Inventário das tools:
+  `erp` (+ `ndc` p/ o laticínio, + `busca` p/ a semântica) e expõe **24 tools**.
+  Não fala com nenhum modelo nem usa chave Anthropic. Inventário das tools:
   - **Resolvers** (nome → sk): `buscar_cliente`, `buscar_vendedor`, `buscar_produto`.
   - **Cotações**: `cotacoes_abertas` (só abertas, por temperatura),
     `cotacoes_periodo` (todas, por período/status/situação), `resumo_cotacoes` (agregado).
@@ -139,6 +184,10 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
   - **Faturamento**: `faturamento_detalhe` (nota a nota), `resumo_faturamento` (agregado).
   - **Amostras**: `amostras` (`tipo` faturadas|pedidos; **ignora** `GRUPO_NEGOCIO`).
   - **Carteira** (relatórios ativos/inativos): `carteira_resumo`, `carteira_clientes`.
+  - **CRM de ações** (prefixo `crm_*`, o ESFORÇO comercial — views
+    `vw_crm_acoes*`): `crm_resumo_acoes`, `crm_acoes`, param `escopo`
+    todas|sdr|vendedor. Pegadinhas na seção do schema (os escopos sdr e
+    vendedor se sobrepõem — não somar).
   - **Conhecimento**: `buscar_conhecimento` (semântica no ChromaDB, não ERP).
   - **Nata do Campo** (prefixo `ndc_*`, 8 tools): universo SEPARADO do ERP —
     outra empresa, outros schemas, outros produtos. Ver seção própria abaixo.
@@ -150,8 +199,16 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
     devolve `quantidade` (volume) além de R$.
   Pontos que só se enxerga lendo o arquivo:
   - `BearerAuthMiddleware` exige `Authorization: Bearer <MCP_BEARER_TOKEN>` em
-    tudo menos `GET /health`; usa `secrets.compare_digest`. O servidor **se
-    recusa a subir** sem token (`RuntimeError` no boot).
+    `/mcp`; usa `secrets.compare_digest`. O servidor **se recusa a subir** sem
+    token (`RuntimeError` no boot). Qualquer rota fora de `/mcp` e `/health`
+    devolve **404, não 401** — de propósito: o conector do Claude sonda
+    `/.well-known/*`/`/register` e, ao receber 401, insiste no fluxo OAuth e
+    falha. Não "corrigir" para 401.
+  - O conector **não envia o bearer**: ele usa a URL secreta
+    `https://mcp.grupoamb.app.br/c/<segredo>/mcp` e o Apache do VPS injeta o
+    header (`RequestHeader set Authorization`). O segredo da URL **≠**
+    `MCP_BEARER_TOKEN` (ele só existe no `proxy.conf` do VPS). Detalhes e
+    runbook em [docs/acesso-externo.md](docs/acesso-externo.md).
   - `TransportSecuritySettings` (anti-DNS-rebinding) valida o header `Host`.
     Por isso `MCP_HOST_PUBLICO` no `.env` é **obrigatório** quando acessado pelo
     proxy do VPS — sem ele o `/mcp` responde 421 "Invalid Host header".
@@ -160,6 +217,13 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
   - `@auditar` loga nome + argumentos de cada tool (rastreabilidade do piloto;
     o "quem" virá com OAuth). `_serializar()` converte datas para ISO antes de
     devolver ao modelo.
+- `busca.py` — busca semântica (fora das camadas do ERP): embute a consulta com
+  o mesmo `bge-m3` da ingestão e consulta a coleção `ambi_conhecimento` (a
+  mesma que o pipeline grava). Clientes ChromaDB/Ollama são singletons
+  **lazy** (o import não falha com o ChromaDB fora). Teto próprio de
+  resultados (`_capar_busca`, 1..20). O achado "singleton não reconecta após
+  restart do ChromaDB" já foi analisado (jun/2026) e descartado: o pool httpx
+  reconecta sozinho.
 
 ### Pegadinha do GRUPO_NEGOCIO (assimetria do data warehouse)
 
@@ -309,6 +373,10 @@ Sempre a partir de `C:\ambi\pipeline` e com o python do venv:
 # Rodar o pipeline em dev (foreground; lê pipeline/.env; escuta só 127.0.0.1:8010)
 & C:\ambi\pipeline\.venv\Scripts\python.exe servidor.py
 
+# Debug da busca semântica direto no ChromaDB (mesmo mecanismo da tool MCP)
+& C:\ambi\pipeline\.venv\Scripts\python.exe consultar.py "cotacao big bags" --fonte whatsapp --n 5
+& C:\ambi\pipeline\.venv\Scripts\python.exe consultar.py --stats   # só contagem
+
 # Health (sem auth) e ingestão (com token do .env)
 (Invoke-WebRequest -UseBasicParsing http://localhost:8010/health).Content
 & C:\ambi\nssm\nssm.exe restart ambi-pipeline   # aplicar mudança de código/.env
@@ -333,8 +401,11 @@ controlado (`arquivo|email|whatsapp`) e vira metadado por chunk junto com
 
 ### agente-whatsapp (Fase 2.4 — Node/Baileys)
 
-Único serviço em **Node.js** (ESM). Baileys `7.0.0-rc13` (pinado exato; o
-dist-tag `latest` aponta pra essa RC, `6.x` é `legacy`). Sempre a partir de
+Único serviço em **Node.js** (ESM). Baileys `7.0.0-rc14` (pinado exato em
+`@whiskeysockets/baileys`; o dist-tag `latest` aponta pra essa RC, `6.x` é
+`legacy`). Pin envelhecido = o WhatsApp rejeita o cliente com **405**, que o
+agente trata como transitório e fica em backoff infinito (parou a ingestão de
+28 a 31/07/2026) — a correção é subir o Baileys. Sempre a partir de
 `C:\ambi\agente-whatsapp`:
 ```powershell
 npm install                              # instala deps (baileys, pino, qrcode-terminal, dotenv)
@@ -346,29 +417,71 @@ node index.js                            # (== npm run parear) Ctrl+C apos "What
 & C:\ambi\agente-whatsapp\instalar_servico.ps1   # cria ambi-whatsapp
 
 Get-Content C:\ambi\logs\agente-whatsapp.log -Wait -Tail 30   # acompanhar
+
+# Diagnóstico em um comando (serviço + log; exit 0 = saudável, 1 = problema; sem admin)
+powershell -ExecutionPolicy Bypass -File C:\ambi\agente-whatsapp\verificar_conexao.ps1
+# Versão p/ o Agendador de Tarefas: mesmo check + evento de Erro no Event Log
+# (+ e-mail se -SmtpServer/-De/-Para). -TestAlert força o caminho de alerta.
+powershell -NoProfile -ExecutionPolicy Bypass -File C:\ambi\agente-whatsapp\monitorar_conexao.ps1
 ```
 Runbook completo de pareamento/reconexão: [docs/runbook-whatsapp.md](docs/runbook-whatsapp.md).
 
-Arquitetura (`src/`): `config.js` (.env explícito, valida token no boot),
-`logger.js` (pino; **logger do Baileys travado em `warn`** e separado do da app
-— em debug/trace o Baileys vaza corpos de mensagem; `redact` defensivo),
-`conexao.js` (makeWASocket + máquina de reconexão: single-flight + geração +
-backoff; `411` terminal **sem apagar sessão**, `401/500` re-pareiam, `515` com
-cap; `acaoParaCodigo` é função pura testável), `mensagens.js` (handler
-`messages.upsert`: `type` `'notify'` (ao vivo) **e** `'append'` (backlog offline reentregue no reconnect — até ~100 msgs; ver runbook), escopo via `WHATSAPP_ESCOPO` (`grupos|privado|todos`, default `todos`: grupos `@g.us` + DM `@s.whatsapp.net`/`@lid`; status/broadcast/newsletter sempre fora), `extractMessageContent`
-antes de ler texto p/ cobrir efêmeras/view-once), `buffer.js` (janela de conversa
-por chat, crash-safe: escrita atômica tmp+rename, fila de saída durável `outbox/`,
-dedup intra-janela por id, fronteira **estável** p/ casar com a dedup por hash do
-pipeline), `clientePipeline.js` (POST `/ingest`, bearer, retry/backoff, `400/422`=descarta,
-transitório=mantém na outbox). Decisões fixas: escopo configurável por
-`WHATSAPP_ESCOPO` (grupos e/ou DM 1:1 — `chatNoEscopo` em `mensagens.js`; em DM
-não há `groupMetadata`, então `chat_nome`/autor caem para `pushName`/jid); ignora
+Sem test runner. As decisões críticas são funções puras exportadas para teste
+ad hoc — `acaoParaCodigo` (`conexao.js`) e `montarJanelas` (`backfill.js`).
+Importar não conecta ao WhatsApp, mas o `config.js` exige o `.env` com token:
+```powershell
+node --input-type=module -e "const { acaoParaCodigo } = await import('./src/conexao.js'); console.log(acaoParaCodigo(500))"
+```
+
+Arquitetura (`src/`): `config.js` (.env explícito; valida token,
+`WHATSAPP_ESCOPO` e `BACKFILL_*` no boot), `logger.js` (pino; **logger do
+Baileys travado em `warn`** e separado do da app — em debug/trace o Baileys vaza
+corpos de mensagem; `redact` defensivo), `escopo.js` (`chatNoEscopo`: predicado
+**único** de escopo, usado por duas camadas que precisam concordar —
+`shouldIgnoreJid` no socket, que descarta antes de decriptar, e o filtro do
+handler), `conexao.js` (makeWASocket + máquina de reconexão: single-flight +
+geração + backoff; `411` terminal **sem apagar sessão**, `401/500` apagam a
+sessão e exigem re-pareamento, `515` com cap; a decisão fica em
+`acaoParaCodigo`), `mensagens.js` (handler `messages.upsert`: `type` `'notify'`
+(ao vivo) **e** `'append'` (backlog offline reentregue no reconnect — até ~100
+msgs; ver runbook); escopo `grupos|privado|todos`, default `todos`: grupos
+`@g.us` + DM `@s.whatsapp.net`/`@lid`; status/broadcast/newsletter sempre fora;
+`extractMessageContent` antes de ler texto p/ cobrir efêmeras/view-once),
+`buffer.js` (janela de conversa por chat, crash-safe: escrita atômica
+tmp+rename, fila de saída durável `outbox/`, dedup intra-janela por id,
+fronteira **estável** p/ casar com a dedup por hash do pipeline),
+`clientePipeline.js` (POST `/ingest`, bearer, retry/backoff, `400/422`=descarta,
+transitório=mantém na outbox), `backfill.js` (ver abaixo). Decisões fixas: em DM
+não há `groupMetadata`, então `chat_nome`/autor caem para `pushName`/jid; ignora
 histórico do pareamento; QR só em TTY (em serviço, QR = sessão inválida → log
-fatal). Estado operacional em `agente-whatsapp/estado/` (gitignored; contém texto
-de conversa — agora inclui conversas privadas, ver nota de privacidade abaixo).
+fatal). Estado operacional em `agente-whatsapp/estado/` (gitignored; contém
+texto de conversa). **Privacidade/LGPD:** `privado` e `todos` capturam conversas
+pessoais 1:1 — o default é `todos`.
+
 **Pegadinha:** Windows não tem SIGTERM real — o NSSM para via console ctrl event;
 o agente ouve `SIGINT`/`SIGTERM`/`SIGBREAK` e sela os buffers no shutdown
 (`AppStopMethodConsole` dá a janela).
+
+**Pegadinha (incidente de 11/09/2026):** `badSession` (500) segue o mesmo
+caminho do `loggedOut` (401): `apagarSessao()` e, em serviço, parada fatal. Um
+`stream:error 500` foi tratado assim, as credenciais foram apagadas e o agente
+ficou 7 dias fora. O mapeamento 500 → apagar sessão **continua** em
+`acaoParaCodigo`.
+
+**Backfill (`src/backfill.js`)** — recupera do **celular** as mensagens de um
+intervalo perdido (downtime longo, que o `type:'append'` não cobre) via
+on-demand history sync. Liga só com `BACKFILL_DESDE` no `.env` (ISO ou epoch em
+segundos; `BACKFILL_ATE` default = agora) e roda em **dry-run por padrão** — só
+ingere com `BACKFILL_DRYRUN=0`, depois de conferir o log. Mecanismo: a 1ª
+mensagem ao vivo de cada chat após religar vira âncora → `fetchMessageHistory`
+pagina para trás até `BACKFILL_DESDE` → as janelas são remontadas com os
+timestamps originais e vão direto para a outbox (`buffer.enfileirarFechada`),
+nunca para o mapa de janelas ao vivo; `origemId` = `jid:tsInicio`, então o que
+já foi ingerido cai na dedup. O handler de `messaging-history.set` só aceita
+`syncType` ON_DEMAND (o histórico do pareamento continua ignorado). Limites:
+chat sem mensagem nova não ganha âncora; o celular precisa estar online; o
+WhatsApp pode devolver incompleto ou não responder (daí o timeout por chat).
+Progresso em `estado/backfill.json`.
 
 ## Ambiente Windows — pegadinhas conhecidas
 
@@ -376,6 +489,19 @@ o agente ouve `SIGINT`/`SIGTERM`/`SIGBREAK` e sela os buffers no shutdown
 - `winget` não existe nesta VM; instalar por download direto.
 - PowerShell: aspas em pacotes pip com colchetes — `"uvicorn[standard]"`.
 - Python default é o 3.13; usar `py -3.11` sempre para os venvs do projeto.
+- ChromaDB escuta **só em `::1`** (IPv6 loopback): use `localhost:8012`;
+  `127.0.0.1:8012` recusa conexão e parece queda. Ollama e pipeline, ao
+  contrário, escutam em `127.0.0.1`.
+
+## Documentação de apoio
+
+- [docs/arquitetura.md](docs/arquitetura.md) — referência detalhada e o porquê
+  de cada decisão (data-base 11/06/2026: cobre só a Fase 1).
+- [docs/acesso-externo.md](docs/acesso-externo.md) — túnel, proxy, URL secreta
+  do conector e runbook de falhas.
+- [docs/seguranca.md](docs/seguranca.md) — endurecimento aplicado.
+- [docs/runbook-whatsapp.md](docs/runbook-whatsapp.md) — pareamento, reconexão,
+  tabela de códigos de desconexão.
 
 ## Perfil do desenvolvedor
 
