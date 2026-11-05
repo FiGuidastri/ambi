@@ -107,6 +107,32 @@ As tabelas transacionais do CRM (crm_kanban, crm_acoes, crm_recomendacoes,
 agenda_comercial, usuarios) continuam FORA do escopo — o agente lê o CRM só
 pelas três views gold documentadas abaixo.
 
+### Margem, comissão e tributos (gold desde 05/11/2026, ETL `c1c2eae`)
+
+Pedido do Rubens (roteiro `ROTEIRO_MCP_CAMPOS_MARGEM.md`; dicionário em
+`C:\ETL\lakehouse_tracking\SCHEMA.md` §4). Expostos nas tools de detalhe e de
+resumo de pedidos, cotações e faturamento. Pegadinhas:
+- **Unidades:** `pct_*` e `percentual_comissao` em **fração** (0.17 = 17%);
+  `percentual_icms` em **ponto percentual** (12 = 12%).
+- **`vlr_total_margem` mudou de base em 05/11/2026:** junto com
+  `vlr_total_margem_liquida`, `vlr_total_cpv` e `vlr_total_liquido`, passou da
+  quantidade pendente para a **pedida**. Antes, todo pedido atendido tinha
+  margem 0; o `total_margem` do `resumo_pedidos` subiu. A margem só da carteira
+  está em `vlr_total_margem_pendente`/`vlr_total_margem_liquida_pendente`.
+- **Receita líquida é `vlr_receita_liquida`**, não `vlr_faturado` (= bruto −
+  IPI). `vlr_total_tributos` = ICMS + ICMS-ST (`vlr_icms_subst`) + IPI + PIS +
+  COFINS e fecha com a soma das parcelas; receita líquida = bruto − tributos.
+- **Percentuais dos resumos são ponderados** (soma ÷ soma), com o denominador
+  restrito às linhas em que o numerador não é nulo (ex.: `pct_atendimento` só
+  onde há `qtd_faturada`). Margem pode ser **negativa** (`pct_mc` até −1,24) e
+  `pct_atendimento` pode passar de 1.
+- `percentual_comissao` da nota: comissão da nota ou, na falta, a do pedido de
+  origem; nulo sem nenhuma das duas. `total_comissao` (pedidos) =
+  `SUM(qtd_pedido * vlr_comissao_unit)`, só linhas com comissão.
+- **Não expostos, de propósito:** `faixa_comissao` (o ERP grava sempre
+  '0.000 / 0.000') e a comissão estimada do faturamento (base de cálculo a
+  confirmar com o Rubens).
+
 ### CRM de ações comerciais (3 views do mesmo schema gold)
 
 Registram o **esforço** comercial (ligação, visita, WhatsApp, proposta) sobre
@@ -196,7 +222,9 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
     PRODUTO** (`dim_produtos.segmento`); o do cliente é `segmento_cliente`.
     Tools de detalhe (`pedidos_periodo`, `faturamento_detalhe`, `cotacoes_periodo`)
     têm `offset` (paginação, varre além do teto de 500/chamada). `resumo_faturamento`
-    devolve `quantidade` (volume) além de R$.
+    devolve `quantidade` (volume) além de R$. Margem/comissão/tributos: ver a
+    seção própria no schema gold — as docstrings das tools repetem as unidades
+    porque é o que o modelo lê.
   Pontos que só se enxerga lendo o arquivo:
   - `BearerAuthMiddleware` exige `Authorization: Bearer <MCP_BEARER_TOKEN>` em
     `/mcp`; usa `secrets.compare_digest`. O servidor **se recusa a subir** sem

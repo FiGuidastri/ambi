@@ -23,6 +23,7 @@ from erp import (
     listar_cotacoes,
     listar_faturamento,
     listar_pedidos,
+    obter_cursor,
     pedidos_periodo,
     resumo_cotacoes,
     resumo_faturamento,
@@ -191,7 +192,104 @@ def main() -> None:
     a2 = [a["acao_id"] for a in crm_acoes(limite=3, offset=3)]
     print(f"   pág1={a1}  pág2={a2}  sobreposição={set(a1) & set(a2)}")
 
+    _secao_margem()
+
     print("\nSmoke test concluído com sucesso.")
+
+
+def _faltando(linha: dict, chaves: set[str]) -> set[str]:
+    """Chaves esperadas que não vieram na linha."""
+    return chaves - set(linha)
+
+
+def _ponderado_ok(valor: object) -> bool:
+    """Percentual ponderado (fração): nulo ou numérico com |valor| <= 10.
+
+    Não exige >= 0: há margem negativa (cotação abaixo do custo), e
+    pct_atendimento pode passar de 1 (faturado acima do pedido).
+    """
+    return valor is None or abs(float(valor)) <= 10  # type: ignore[arg-type]
+
+
+def _secao_margem() -> None:
+    """29. Campos de margem/comissão/tributos (roteiro de 05/11/2026)."""
+    print("\n29. Margem, comissão e tributos (gold de 05/11/2026):")
+
+    novos_pedido = {
+        "tipo_frete", "qtd_faturada", "pct_atendimento", "vlr_unitario",
+        "vlr_liquido_unit", "vlr_unit_mc", "vlr_total_margem",
+        "vlr_total_margem_liquida", "pct_margem_liquida",
+        "vlr_total_margem_pendente", "vlr_total_margem_liquida_pendente",
+        "vlr_total_cpv", "custo_frete_unit", "vlr_comissao_unit",
+        "percentual_comissao", "custo_operacional", "percentual_icms",
+    }
+    novos_cotacao = {
+        "condicao_pagamento", "vlr_liquido_unit", "vlr_unit_mc",
+        "vlr_unit_mc_liquido", "pct_mc", "vlr_custo", "custo_operacional",
+    }
+    novos_fat = {
+        "vlr_receita_liquida", "vlr_total_tributos", "vlr_icms", "vlr_icms_subst",
+        "vlr_ipi", "vlr_pis", "vlr_cofins", "vlr_frete", "percentual_comissao",
+    }
+
+    detalhes = {
+        "listar_pedidos": (listar_pedidos(data_inicio=ANO_INI, data_fim=ANO_FIM, limite=3), novos_pedido),
+        "listar_cotacoes": (listar_cotacoes(data_inicio=ANO_INI, data_fim=ANO_FIM, limite=3), novos_cotacao),
+        "cotacoes_abertas": (cotacoes_abertas(limite=3), novos_cotacao),
+        "listar_faturamento": (listar_faturamento(data_inicio=ANO_INI, data_fim=ANO_FIM, limite=3), novos_fat),
+    }
+    for nome, (linhas, chaves) in detalhes.items():
+        assert linhas, f"{nome} não devolveu linhas em 2026"
+        falta = _faltando(linhas[0], chaves)
+        assert not falta, f"{nome} sem as colunas {sorted(falta)}"
+        assert "faixa_comissao" not in linhas[0], f"{nome} expõe faixa_comissao (vazia na origem)"
+        print(f"   {nome:<20} ok ({len(chaves)} campos novos)")
+
+    rp = resumo_pedidos(data_inicio=ANO_INI, data_fim=ANO_FIM, agrupar_por="vendedor", limite=5)
+    rf = resumo_faturamento(data_inicio=ANO_INI, data_fim=ANO_FIM, agrupar_por="vendedor", limite=5)
+    rc = resumo_cotacoes(data_inicio=ANO_INI, data_fim=ANO_FIM, agrupar_por="vendedor", limite=5)
+    resumos = {
+        "resumo_pedidos": (rp, {
+            "total_margem", "total_margem_liquida", "total_cpv", "total_comissao",
+            "total_margem_pendente", "total_margem_liquida_pendente",
+            "pct_margem_liquida", "pct_atendimento",
+        }, ("pct_margem_liquida", "pct_atendimento")),
+        "resumo_faturamento": (rf, {
+            "total_receita_liquida", "total_tributos", "total_icms", "total_icms_st",
+            "total_ipi", "total_pis", "total_cofins", "total_frete",
+        }, ()),
+        "resumo_cotacoes": (rc, {"pct_mc"}, ("pct_mc",)),
+    }
+    for nome, (linhas, chaves, pcts) in resumos.items():
+        assert linhas, f"{nome} não devolveu grupos em 2026"
+        falta = _faltando(linhas[0], chaves)
+        assert not falta, f"{nome} sem as colunas {sorted(falta)}"
+        for r in linhas:
+            for p in pcts:
+                assert _ponderado_ok(r[p]), f"{nome}.{p} fora da faixa: {r[p]} ({r['grupo']})"
+        print(f"   {nome:<20} ok")
+
+    for r in rp[:3]:
+        print(f"   {str(r['grupo'])[:24]:<24} margem={r['total_margem']} "
+              f"margem_pend={r['total_margem_pendente']} "
+              f"pct_ml={r['pct_margem_liquida']} atend={r['pct_atendimento']}")
+    for r in rf[:3]:
+        parcelas = sum(float(r[k] or 0) for k in
+                       ("total_icms", "total_icms_st", "total_ipi", "total_pis", "total_cofins"))
+        print(f"   {str(r['grupo'])[:24]:<24} rec_liq={r['total_receita_liquida']} "
+              f"bruto={r['total_bruto']} tributos={r['total_tributos']} "
+              f"soma_parcelas={parcelas:.2f}")
+
+    # Prova de que a carga com a regra nova chegou: até 05/11/2026 todo pedido
+    # atendido (pendente = 0) tinha margem 0, porque ela era sobre o saldo.
+    with obter_cursor() as cur:
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM fato_pedidos "
+            "WHERE vlr_total_pendente = 0 AND vlr_total_margem <> 0"
+        )
+        n = cur.fetchone()["n"]
+    assert n > 0, "nenhum pedido atendido com margem: a gold ainda está na regra antiga"
+    print(f"   regra nova na gold: {n} pedidos atendidos com margem <> 0")
 
 
 if __name__ == "__main__":

@@ -186,6 +186,10 @@ def cotacoes_abertas(
     `temperatura` filtra um nível ('QUENTE'|'MORNO'|'FRIO'|'NULO'). `sk_vendedor`,
     `sk_cliente` e `sk_produto` filtram — resolva os nomes antes com
     buscar_vendedor/buscar_cliente/buscar_produto.
+    Margem por linha: `vlr_mc_total` (R$), `vlr_unit_mc`/`vlr_unit_mc_liquido`
+    (R$/unid.) e `pct_mc` em FRAÇÃO (0.17 = 17%); pode ser negativa (cotação
+    abaixo do custo). Traz também `condicao_pagamento`, `vlr_custo` e
+    `custo_operacional`.
     """
     linhas = erp.cotacoes_abertas(
         sk_vendedor=sk_vendedor,
@@ -218,6 +222,12 @@ def pedidos_periodo(
     com buscar_cliente/buscar_vendedor/buscar_produto. `segmento` filtra pelo
     segmento DO PRODUTO. `offset` pagina (some com `limite` para varrer além do
     teto de uma chamada: offset=0, depois offset=limite, etc.).
+    Margem e comissão por linha: `vlr_total_margem`, `vlr_total_margem_liquida`
+    e `vlr_total_cpv` são sobre a quantidade PEDIDA (incluem o já faturado);
+    a margem só do saldo a faturar está em `vlr_total_margem_pendente` e
+    `vlr_total_margem_liquida_pendente`. `pct_atendimento`, `pct_margem_liquida`
+    e `percentual_comissao` vêm em FRAÇÃO (0.17 = 17%); `percentual_icms` vem em
+    PONTO PERCENTUAL (12 = 12%). Comissão em R$ = qtd_pedido × vlr_comissao_unit.
     """
     linhas = erp.pedidos_periodo(
         data_inicio=data_inicio,
@@ -253,9 +263,14 @@ def resumo_faturamento(
     Use para "quanto faturamos" (em R$ E em volume), rankings e totais.
     `agrupar_por` define a dimensão: vendedor, cliente, segmento (DO PRODUTO),
     segmento_cliente, produto, linha (de produto), uf ou mes. Devolve, por grupo,
-    qtd de notas, **quantidade (volume)**, total faturado e total bruto (maior
-    total primeiro). Filtros opcionais por cliente/vendedor/produto e `segmento`
+    qtd de notas, **quantidade (volume)**, total faturado, total bruto, receita
+    líquida, tributos (total e cada parcela) e frete (maior total faturado
+    primeiro). Filtros opcionais por cliente/vendedor/produto e `segmento`
     (do produto) — resolva os nomes antes com as tools buscar_*.
+    RECEITA LÍQUIDA é `total_receita_liquida` — NÃO `total_faturado`, que é só
+    bruto − IPI. `total_tributos` = ICMS + ICMS-ST + IPI + PIS + COFINS (as
+    parcelas `total_icms`, `total_icms_st`, `total_ipi`, `total_pis`,
+    `total_cofins` fecham com ele).
     """
     linhas = erp.resumo_faturamento(
         data_inicio=data_inicio,
@@ -325,6 +340,9 @@ def cotacoes_periodo(
     `temperatura` ('QUENTE'|'MORNO'|'FRIO'|'NULO') são filtros opcionais.
     `sk_cliente`/`sk_vendedor`/`sk_produto` filtram — resolva os nomes antes.
     `offset` pagina (use com `limite` para varrer além do teto de uma chamada).
+    Margem por linha: `vlr_mc_total` (R$), `vlr_unit_mc`/`vlr_unit_mc_liquido`
+    (R$/unid.) e `pct_mc` em FRAÇÃO (0.17 = 17%); pode ser negativa. Traz também
+    `condicao_pagamento`, `vlr_custo` e `custo_operacional`.
     """
     linhas = erp.cotacoes_periodo(
         data_inicio=data_inicio,
@@ -360,6 +378,11 @@ def faturamento_detalhe(
     resumo_faturamento. Filtros opcionais por cliente/vendedor/produto e
     `segmento` (do produto). `offset` pagina (use com `limite` para varrer além
     do teto de uma chamada).
+    Por nota: receita líquida é `vlr_receita_liquida` (NÃO `vlr_faturado`, que é
+    só bruto − IPI); `vlr_total_tributos` = ICMS + ICMS-ST (`vlr_icms_subst`) +
+    IPI + PIS + COFINS; `vlr_frete`. `percentual_comissao` vem em FRAÇÃO
+    (0.03 = 3%): é a comissão da nota ou, se ela não tiver, a do pedido de
+    origem; nulo quando nenhuma das duas existe.
     """
     linhas = erp.faturamento_detalhe(
         data_inicio=data_inicio,
@@ -394,8 +417,15 @@ def resumo_pedidos(
     Use para "quanto pedimos/vendemos em pedidos", rankings e totais de pedidos.
     `agrupar_por`: vendedor, cliente, segmento (DO PRODUTO), segmento_cliente,
     produto, linha, status, uf ou mes. Devolve por grupo: qtd de linhas, qtd
-    total, valor total do pedido, valor pendente e margem total. Filtros
-    opcionais por cliente/vendedor/produto e `segmento` (do produto).
+    total, valor total do pedido, valor pendente, margens, CPV e comissão.
+    Filtros opcionais por cliente/vendedor/produto e `segmento` (do produto).
+    `total_margem`, `total_margem_liquida` e `total_cpv` são sobre a quantidade
+    PEDIDA (incluem pedidos já atendidos; desde 05/11/2026 — antes eram só
+    sobre o saldo). Margem só da carteira a faturar: `total_margem_pendente` e
+    `total_margem_liquida_pendente`. `total_comissao` (R$) soma só as linhas
+    que têm comissão cadastrada. `pct_margem_liquida` e `pct_atendimento` são
+    PONDERADOS (soma ÷ soma) e vêm em FRAÇÃO (0.17 = 17%) — para recortes
+    maiores, recalcule a partir dos totais, nunca faça média simples dos pct.
     """
     linhas = erp.resumo_pedidos(
         data_inicio=data_inicio,
@@ -429,8 +459,9 @@ def resumo_cotacoes(
     Use para "quanto cotamos", rankings e totais de cotações. `agrupar_por`:
     vendedor, cliente, produto, linha, segmento, negocio, temperatura, status,
     situacao, uf ou mes. Devolve por grupo: qtd de cotações, qtd total, valor
-    total cotado e margem de contribuição total. Filtros opcionais por cliente/
-    vendedor/produto.
+    total cotado, margem de contribuição total e `pct_mc` (margem ÷ valor
+    cotado, PONDERADO, em FRAÇÃO: 0.17 = 17%; pode ser negativo). Filtros
+    opcionais por cliente/vendedor/produto.
     """
     linhas = erp.resumo_cotacoes(
         data_inicio=data_inicio,

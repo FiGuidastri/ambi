@@ -28,6 +28,21 @@ Filtro de linha de negócio (GRUPO_NEGOCIO) — ATENÇÃO à assimetria do model
     dimensão (o LEFT JOIN passa a se comportar como INNER JOIN no escopo).
     Aceitável: uma linha sem produto resolvido não pode ser atribuída a BAG.
 
+Campos de margem/comissão/tributos (gold desde 05/11/2026, ETL c1c2eae):
+    - `pct_*` e `percentual_comissao` vêm em FRAÇÃO (0.17 = 17%);
+      `percentual_icms` vem em PONTO PERCENTUAL (12 = 12%).
+    - fato_pedidos: `vlr_total_margem`, `vlr_total_margem_liquida` e
+      `vlr_total_cpv` são sobre qtd_pedido (até 05/11/2026 eram sobre
+      qtd_pendente, e pedido atendido ficava com margem 0). A margem só da
+      carteira está nos `*_pendente`.
+    - fato_faturamento: receita líquida = `vlr_receita_liquida`; `vlr_faturado`
+      é só bruto − IPI. `vlr_total_tributos` = ICMS + ICMS-ST + IPI + PIS +
+      COFINS. `faixa_comissao` NÃO é exposta: o ERP devolve sempre
+      '0.000 / 0.000'.
+    - Percentuais dos resumos são PONDERADOS (soma ÷ soma), com o denominador
+      restrito às linhas em que o numerador existe — média simples de pct_*
+      por linha distorce.
+
 Estas são as consultas-BASE (genéricas, com filtros opcionais). As tools
 especializadas do MCP (cotacoes_abertas, pedidos_periodo, resumo_faturamento)
 serão construídas sobre estas em etapa seguinte.
@@ -133,10 +148,27 @@ def listar_pedidos(
             c.nome_cliente,
             v.nome_vendedor,
             p.descricao            AS produto,
+            f.tipo_frete,
             f.qtd_pedido,
+            f.qtd_faturada,
             f.qtd_pendente,
+            f.pct_atendimento,
+            f.vlr_unitario,
+            f.vlr_liquido_unit,
             f.vlr_total_pedido,
             f.vlr_total_pendente,
+            f.vlr_unit_mc,
+            f.vlr_total_margem,
+            f.vlr_total_margem_liquida,
+            f.pct_margem_liquida,
+            f.vlr_total_margem_pendente,
+            f.vlr_total_margem_liquida_pendente,
+            f.vlr_total_cpv,
+            f.custo_frete_unit,
+            f.vlr_comissao_unit,
+            f.percentual_comissao,
+            f.custo_operacional,
+            f.percentual_icms,
             f.cidade,
             f.uf
         FROM fato_pedidos f
@@ -215,9 +247,16 @@ def listar_cotacoes(
             c.nome_cliente,
             v.nome_vendedor,
             p.descricao            AS produto,
+            f.condicao_pagamento,
             f.qtd_cotacao,
+            f.vlr_liquido_unit,
             f.vlr_total_cotacao,
+            f.vlr_unit_mc,
+            f.vlr_unit_mc_liquido,
             f.vlr_mc_total,
+            f.pct_mc,
+            f.vlr_custo,
+            f.custo_operacional,
             f.cidade,
             f.uf
         FROM fato_cotacoes f
@@ -286,6 +325,15 @@ def listar_faturamento(
             f.quantidade,
             f.vlr_faturado,
             f.vlr_bruto,
+            f.vlr_receita_liquida,
+            f.vlr_total_tributos,
+            f.vlr_icms,
+            f.vlr_icms_subst,
+            f.vlr_ipi,
+            f.vlr_pis,
+            f.vlr_cofins,
+            f.vlr_frete,
+            f.percentual_comissao,
             f.tipo_operacao,
             f.cidade,
             f.uf
@@ -407,9 +455,16 @@ def cotacoes_abertas(
             c.nome_cliente,
             v.nome_vendedor,
             p.descricao            AS produto,
+            f.condicao_pagamento,
             f.qtd_cotacao,
+            f.vlr_liquido_unit,
             f.vlr_total_cotacao,
+            f.vlr_unit_mc,
+            f.vlr_unit_mc_liquido,
             f.vlr_mc_total,
+            f.pct_mc,
+            f.vlr_custo,
+            f.custo_operacional,
             f.cidade,
             f.uf
         FROM fato_cotacoes f
@@ -494,8 +549,10 @@ def resumo_faturamento(
     """Faturamento agregado num período, somando quantidade e vlr_faturado.
 
     `agrupar_por`: 'vendedor'|'cliente'|'segmento'|'produto'|'linha'|'uf'|'mes'.
-    Devolve, por grupo, qtd de notas, **quantidade (volume)**, total faturado e
-    total bruto, ordenado do maior total para o menor. Filtros opcionais por
+    Devolve, por grupo, qtd de notas, **quantidade (volume)**, total faturado
+    (bruto − IPI), total bruto, receita líquida, total de tributos e cada
+    parcela (ICMS, ICMS-ST, IPI, PIS, COFINS) e frete, ordenado do maior total
+    faturado para o menor. Filtros opcionais por
     cliente/vendedor/produto e `segmento` (do produto). Respeita GRUPO_NEGOCIO
     via dim_produtos.grupo_negocio (a fato de faturamento não tem coluna
     `negocio` própria — ver nota do módulo).
@@ -546,7 +603,15 @@ def resumo_faturamento(
             COUNT(*)                      AS qtd_notas,
             ROUND(SUM(f.quantidade), 2)   AS quantidade,
             ROUND(SUM(f.vlr_faturado), 2) AS total_faturado,
-            ROUND(SUM(f.vlr_bruto), 2)    AS total_bruto
+            ROUND(SUM(f.vlr_bruto), 2)    AS total_bruto,
+            ROUND(SUM(f.vlr_receita_liquida), 2) AS total_receita_liquida,
+            ROUND(SUM(f.vlr_total_tributos), 2)  AS total_tributos,
+            ROUND(SUM(f.vlr_icms), 2)            AS total_icms,
+            ROUND(SUM(f.vlr_icms_subst), 2)      AS total_icms_st,
+            ROUND(SUM(f.vlr_ipi), 2)             AS total_ipi,
+            ROUND(SUM(f.vlr_pis), 2)             AS total_pis,
+            ROUND(SUM(f.vlr_cofins), 2)          AS total_cofins,
+            ROUND(SUM(f.vlr_frete), 2)           AS total_frete
         FROM fato_faturamento f
         {joins_sql}
         WHERE {' AND '.join(clausulas)}
@@ -655,7 +720,10 @@ def resumo_pedidos(
 
     `agrupar_por`: 'vendedor'|'cliente'|'segmento'|'produto'|'linha'|'status'|
     'uf'|'mes'. Devolve por grupo: qtd de linhas de pedido, qtd total, valor
-    total do pedido, valor pendente e margem total, do maior valor para o menor.
+    total do pedido, valor pendente, margem total e líquida (sobre a qtd
+    PEDIDA), CPV, comissão (só linhas com comissão), margem da carteira
+    (`*_pendente`) e os ponderados `pct_margem_liquida` e `pct_atendimento`
+    (fração), do maior valor para o menor.
     Filtros opcionais por cliente/vendedor/produto e `segmento` (do produto).
     Escopo GRUPO_NEGOCIO via dim_produtos.grupo_negocio (fato_pedidos não tem
     `negocio` próprio).
@@ -707,7 +775,18 @@ def resumo_pedidos(
             ROUND(SUM(f.qtd_pedido), 2)          AS qtd_total,
             ROUND(SUM(f.vlr_total_pedido), 2)    AS total_pedido,
             ROUND(SUM(f.vlr_total_pendente), 2)  AS total_pendente,
-            ROUND(SUM(f.vlr_total_margem), 2)    AS total_margem
+            ROUND(SUM(f.vlr_total_margem), 2)    AS total_margem,
+            ROUND(SUM(f.vlr_total_margem_liquida), 2)          AS total_margem_liquida,
+            ROUND(SUM(f.vlr_total_cpv), 2)                     AS total_cpv,
+            ROUND(SUM(f.qtd_pedido * f.vlr_comissao_unit), 2)  AS total_comissao,
+            ROUND(SUM(f.vlr_total_margem_pendente), 2)         AS total_margem_pendente,
+            ROUND(SUM(f.vlr_total_margem_liquida_pendente), 2) AS total_margem_liquida_pendente,
+            ROUND(SUM(f.vlr_total_margem_liquida)
+                  / NULLIF(SUM(CASE WHEN f.vlr_total_margem_liquida IS NOT NULL
+                                    THEN f.vlr_total_pedido END), 0), 4) AS pct_margem_liquida,
+            ROUND(SUM(f.qtd_faturada)
+                  / NULLIF(SUM(CASE WHEN f.qtd_faturada IS NOT NULL
+                                    THEN f.qtd_pedido END), 0), 4)       AS pct_atendimento
         FROM fato_pedidos f
         {joins_sql}
         WHERE {' AND '.join(clausulas)}
@@ -754,8 +833,9 @@ def resumo_cotacoes(
 
     `agrupar_por`: 'vendedor'|'cliente'|'produto'|'linha'|'segmento'|'negocio'|
     'temperatura'|'status'|'situacao'|'uf'|'mes'. Devolve por grupo: qtd de
-    cotações, qtd total, valor total cotado e margem de contribuição total, do
-    maior valor para o menor. Filtros opcionais por cliente/vendedor/produto.
+    cotações, qtd total, valor total cotado, margem de contribuição total e o
+    ponderado `pct_mc` (margem ÷ valor cotado, fração), do maior valor para o
+    menor. Filtros opcionais por cliente/vendedor/produto.
     Escopo GRUPO_NEGOCIO via fato_cotacoes.negocio (coluna comercial própria).
     """
     if agrupar_por not in _GRUPOS_COTACOES:
@@ -795,7 +875,10 @@ def resumo_cotacoes(
             COUNT(*)                           AS qtd_cotacoes,
             ROUND(SUM(f.qtd_cotacao), 2)       AS qtd_total,
             ROUND(SUM(f.vlr_total_cotacao), 2) AS total_cotado,
-            ROUND(SUM(f.vlr_mc_total), 2)      AS total_mc
+            ROUND(SUM(f.vlr_mc_total), 2)      AS total_mc,
+            ROUND(SUM(f.vlr_mc_total)
+                  / NULLIF(SUM(CASE WHEN f.vlr_mc_total IS NOT NULL
+                                    THEN f.vlr_total_cotacao END), 0), 4) AS pct_mc
         FROM fato_cotacoes f
         {joins_sql}
         WHERE {' AND '.join(clausulas)}
