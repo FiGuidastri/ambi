@@ -22,7 +22,7 @@ const TIPOS_IGNORADOS = new Set([
 ])
 
 // messageTimestamp pode vir como number ou Long (protobufjs). Normaliza p/ segundos.
-function normalizarTs(ts) {
+export function normalizarTs(ts) {
   if (ts == null) return Math.floor(Date.now() / 1000)
   if (typeof ts === 'number') return ts
   if (typeof ts?.toNumber === 'function') return ts.toNumber()
@@ -32,7 +32,7 @@ function normalizarTs(ts) {
 
 // Extrai o texto de uma WAMessage, desembrulhando efemeras/view-once antes.
 // Retorna o texto (trim) ou null se nao houver conteudo textual util.
-function extrairTexto(message) {
+export function extrairTexto(message) {
   const conteudo = extractMessageContent(message)
   if (!conteudo) return null
   const tipo = getContentType(conteudo)
@@ -51,7 +51,7 @@ function extrairTexto(message) {
 // rate limit; nunca chamar por mensagem.
 const cacheSubject = new Map() // jid -> { subject, em }
 
-async function assuntoGrupo(sock, jid) {
+export async function assuntoGrupo(sock, jid) {
   const agora = Date.now()
   const cache = cacheSubject.get(jid)
   if (cache && agora - cache.em < config.GROUP_META_TTL_MS) {
@@ -83,7 +83,11 @@ export function escutarAtualizacoesDeGrupo(sock) {
 }
 
 // Cria o callback do evento 'messages.upsert' para um socket especifico.
-export function criarHandler(sock, buffer) {
+// `aoVivo` (opcional) recebe cada mensagem em escopo ANTES da extracao de
+// texto — e o gancho do backfill, que so precisa da chave como ancora (uma
+// mensagem sem texto util serve de posicao no chat). Injetado como callback
+// para nao criar import circular com backfill.js.
+export function criarHandler(sock, buffer, aoVivo = null) {
   return async ({ messages, type }) => {
     // 'notify' = mensagens novas em tempo real.
     // 'append' = backlog que o servidor REENTREGA no reconnect (mensagens de
@@ -104,6 +108,14 @@ export function criarHandler(sock, buffer) {
 
         const jid = m.key?.remoteJid
         if (!chatNoEscopo(jid)) continue // ESCOPO: grupos e/ou DM (ver config.ESCOPO)
+
+        if (aoVivo) {
+          try {
+            aoVivo(sock, jid, m.key, normalizarTs(m.messageTimestamp))
+          } catch (e) {
+            appLogger.error({ jid, erro: e?.message }, 'falha no gancho de backfill')
+          }
+        }
 
         const texto = extrairTexto(m.message)
         if (!texto) continue // sem texto util (midia pura/sticker/etc.)

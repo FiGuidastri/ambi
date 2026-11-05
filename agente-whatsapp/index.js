@@ -15,6 +15,7 @@ import { appLogger } from './src/logger.js'
 import * as buffer from './src/buffer.js'
 import { criarHandler, escutarAtualizacoesDeGrupo } from './src/mensagens.js'
 import { iniciar, definirAoConectar, encerrar } from './src/conexao.js'
+import * as backfill from './src/backfill.js'
 
 let drenoTimer = null
 let encerrando = false
@@ -33,10 +34,15 @@ async function main() {
     buffer.drenarOutbox().catch((e) => appLogger.error({ erro: e?.message }, 'falha no dreno periodico'))
   }, config.DRENO_INTERVALO_MS)
 
-  // A cada (re)conexao, registra o handler de mensagens no socket novo.
+  backfill.inicializar() // no-op se BACKFILL_DESDE nao estiver setado
+
+  // A cada (re)conexao, registra os handlers no socket novo.
   definirAoConectar((sock) => {
-    sock.ev.on('messages.upsert', criarHandler(sock, buffer))
+    sock.ev.on('messages.upsert', criarHandler(sock, buffer, backfill.aoVivo))
     escutarAtualizacoesDeGrupo(sock) // invalida cache de nome em renomeacao
+    // Historico sob demanda (backfill). O handler ignora tudo que nao for
+    // syncType ON_DEMAND, entao nao processa historico de pareamento.
+    sock.ev.on('messaging-history.set', backfill.criarHandlerHistorico(sock, buffer))
   })
 
   await iniciar()

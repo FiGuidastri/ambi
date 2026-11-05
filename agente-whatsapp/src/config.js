@@ -57,6 +57,27 @@ const STATE_DIR = (env.STATE_DIR ?? path.join(RAIZ_AGENTE, 'estado')).trim()
 const JANELAS_DIR = path.join(STATE_DIR, 'janelas')
 const OUTBOX_DIR = path.join(STATE_DIR, 'outbox')
 
+// --- Backfill (recuperacao de downtime) -------------------------------------
+// Desligado por padrao: so liga com BACKFILL_DESDE preenchido. Recupera do
+// CELULAR as mensagens de um intervalo perdido, via on-demand history sync.
+// Ver src/backfill.js para o mecanismo e os limites.
+const dataEnv = (chave) => {
+  const v = (env[chave] ?? '').trim()
+  if (!v) return null
+  const ms = /^\d+$/.test(v) ? Number(v) * 1000 : Date.parse(v)
+  if (!Number.isFinite(ms)) {
+    throw new Error(`${chave} invalido: "${v}". Use ISO (2026-09-11T09:26:00-03:00) ou epoch em segundos.`)
+  }
+  return Math.floor(ms / 1000)
+}
+
+const BACKFILL_DESDE = dataEnv('BACKFILL_DESDE')
+const BACKFILL_ATE = dataEnv('BACKFILL_ATE') ?? Math.floor(Date.now() / 1000)
+
+if (BACKFILL_DESDE && BACKFILL_DESDE >= BACKFILL_ATE) {
+  throw new Error('BACKFILL_DESDE deve ser anterior a BACKFILL_ATE.')
+}
+
 export default {
   PIPELINE_URL,
   PIPELINE_BEARER_TOKEN,
@@ -95,4 +116,18 @@ export default {
 
   // Dreno periodico da fila de saida (reenvia janelas presas se o pipeline caiu).
   DRENO_INTERVALO_MS: num('DRENO_INTERVALO_MS', 60000),
+
+  // --- Backfill (ver bloco acima e src/backfill.js) ---
+  // Intervalo a recuperar (epoch em segundos). BACKFILL_DESDE nulo = desligado.
+  BACKFILL_DESDE,
+  BACKFILL_ATE,
+  // DRY-RUN LIGADO POR PADRAO: loga o que recuperaria e NAO ingere nada.
+  // So desligue (BACKFILL_DRYRUN=0) depois de conferir o dry-run no log.
+  BACKFILL_DRYRUN: (env.BACKFILL_DRYRUN ?? '1').trim() !== '0',
+  // Mensagens por rodada de fetchMessageHistory e teto de rodadas por chat.
+  BACKFILL_LOTE: num('BACKFILL_LOTE', 50),
+  BACKFILL_MAX_RODADAS: num('BACKFILL_MAX_RODADAS', 20),
+  // Silencio apos o ultimo lote para considerar o chat esgotado (o celular
+  // simplesmente nao responde quando nao ha mais historico).
+  BACKFILL_TIMEOUT_MS: num('BACKFILL_TIMEOUT_MS', 90000),
 }

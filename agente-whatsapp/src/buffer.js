@@ -110,6 +110,24 @@ export function fechar(jid, motivo) {
   return comLock(jid, () => fecharInterno(jid, motivo))
 }
 
+// Enfileira uma janela JA MONTADA por fora (backfill de downtime) na mesma fila
+// de saida das janelas ao vivo: mesma durabilidade, mesmo dreno, mesmo formato.
+// NAO passa pelo mapa de janelas ao vivo — uma janela historica nunca deve se
+// misturar a conversa corrente do mesmo jid. Roda sob o lock do jid para nao
+// correr com um fechamento ao vivo gravando na outbox ao mesmo tempo.
+export function enfileirarFechada(closed) {
+  return comLock(closed.jid, async () => {
+    appLogger.info(
+      { jid: closed.jid, origem_id: closed.origemId, n_mensagens: closed.linhas.length, origem: 'backfill' },
+      'janela de backfill enfileirada'
+    )
+    await escreverAtomico(arquivoOutbox(closed.origemId), closed)
+    enviarClosed(closed).catch((e) =>
+      appLogger.error({ origem_id: closed.origemId, erro: e?.message }, 'falha ao enviar janela de backfill')
+    )
+  })
+}
+
 // --- Núcleo (assume execucao sob o lock do jid) ------------------------------
 
 async function appendInterno(jid, { id, ts, autor, texto, subject }) {
