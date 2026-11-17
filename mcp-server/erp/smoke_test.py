@@ -8,6 +8,7 @@ import logging
 from datetime import date
 
 from erp import (
+    FILIAL_PROPACK,
     amostras_faturadas,
     amostras_pedidos,
     buscar_cliente_por_nome,
@@ -24,12 +25,15 @@ from erp import (
     listar_faturamento,
     listar_pedidos,
     obter_cursor,
+    ordens_producao,
     pedidos_periodo,
     resumo_cotacoes,
     resumo_faturamento,
     resumo_pedidos,
+    resumo_producao,
     testar_conexao,
 )
+from erp.repositorio import GRUPO_NEGOCIO
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
@@ -195,6 +199,7 @@ def main() -> None:
     _secao_margem()
     _secao_vinculo()
     _secao_resultado()
+    _secao_propack()
 
     print("\nSmoke test concluído com sucesso.")
 
@@ -452,6 +457,115 @@ def _secao_resultado() -> None:
         "contagem por cotação distinta deixa de valer"
     )
     print("   resultado/motivo iguais em todos os itens da cotação (premissa) ok")
+
+
+def _escalar(sql: str, params: tuple = ()) -> object:
+    """Primeiro valor da primeira linha de uma consulta direta (conferência)."""
+    with obter_cursor() as cur:
+        cur.execute(sql, params)
+        return next(iter(cur.fetchone().values()))
+
+
+def _secao_propack() -> None:
+    """32. Escopo por filial (PROPACK 63_1) e ordens de produção (17/11/2026)."""
+    print("\n32. PROPACK (filial 63_1) e ordens de produção:")
+    f = FILIAL_PROPACK
+
+    # Escopo por filial: todas as linhas de produto, não só o GRUPO_NEGOCIO.
+    por_negocio = resumo_pedidos(ANO_INI, ANO_FIM, agrupar_por="negocio", filial=f)
+    negocios = {r["grupo"] for r in por_negocio}
+    assert negocios - {"BAG"}, f"escopo da filial ainda filtra BAG: {negocios}"
+    tot_tool = sum(float(r["total_pedido"] or 0) for r in por_negocio)
+    tot_sql = float(_escalar(
+        "SELECT COALESCE(SUM(vlr_total_pedido), 0) FROM fato_pedidos "
+        "WHERE sk_filial = %s AND data_emissao BETWEEN %s AND %s", (f, ANO_INI, ANO_FIM)))
+    assert abs(tot_tool - tot_sql) < 1, f"pedidos PROPACK: tool={tot_tool} sql={tot_sql}"
+    print(f"   pedidos 2026 por negócio {sorted(negocios, key=str)}: "
+          f"R$ {tot_tool:,.0f} = SQL direto ok")
+
+    # Regressão do refactor: sem `filial`, o escopo continua o GRUPO_NEGOCIO.
+    if GRUPO_NEGOCIO:
+        bag_tool = sum(float(r["total_pedido"] or 0)
+                       for r in resumo_pedidos(ANO_INI, ANO_FIM, agrupar_por="mes"))
+        bag_sql = float(_escalar(
+            "SELECT COALESCE(SUM(f.vlr_total_pedido), 0) FROM fato_pedidos f "
+            "JOIN dim_produtos p ON p.sk_produto = f.sk_produto "
+            "WHERE p.grupo_negocio = %s AND f.data_emissao BETWEEN %s AND %s",
+            (GRUPO_NEGOCIO, ANO_INI, ANO_FIM)))
+        assert abs(bag_tool - bag_sql) < 1, f"escopo {GRUPO_NEGOCIO} mudou: {bag_tool} x {bag_sql}"
+        print(f"   sem filial o escopo segue {GRUPO_NEGOCIO}: R$ {bag_tool:,.0f} = SQL direto ok")
+        # A regra "margem só com CPV" é só do escopo de filial: sem filial a
+        # margem continua a coluna crua — inclusive nas linhas BAG antigas sem
+        # CPV (base inteira, não só 2026).
+        desde = date(2020, 1, 1)
+        mg_tool = sum(float(r["total_margem"] or 0)
+                      for r in resumo_pedidos(desde, ANO_FIM, agrupar_por="mes", limite=500))
+        mg_sql = float(_escalar(
+            "SELECT COALESCE(SUM(f.vlr_total_margem), 0) FROM fato_pedidos f "
+            "JOIN dim_produtos p ON p.sk_produto = f.sk_produto "
+            "WHERE p.grupo_negocio = %s AND f.data_emissao BETWEEN %s AND %s",
+            (GRUPO_NEGOCIO, desde, ANO_FIM)))
+        assert abs(mg_tool - mg_sql) < 1, f"margem {GRUPO_NEGOCIO} mudou: {mg_tool} x {mg_sql}"
+        print(f"   margem {GRUPO_NEGOCIO} desde 2020 inalterada (coluna crua): R$ {mg_tool:,.0f} ok")
+
+    # No escopo de filial, margem só onde há CPV: sem custo, o ERP grava
+    # margem = preço líquido, e isso não pode virar rentabilidade.
+    for r in por_negocio:
+        if r["total_cpv"] is None:
+            assert r["total_margem"] is None and r["pct_margem_liquida"] is None, (
+                f"grupo {r['grupo']} sem CPV com margem {r['total_margem']}"
+            )
+    print("   margem PROPACK só nos grupos com CPV: "
+          f"{[(r['grupo'], r['total_margem']) for r in por_negocio]}")
+
+    fat = resumo_faturamento(ANO_INI, ANO_FIM, agrupar_por="negocio", filial=f)
+    assert fat, "faturamento PROPACK 2026 vazio"
+    det = faturamento_detalhe(ANO_INI, ANO_FIM, filial=f, limite=3)
+    assert det, "faturamento_detalhe PROPACK 2026 vazio"
+    print(f"   faturamento 2026: {len(fat)} grupos de negócio, detalhe ok")
+
+    # Premissa das docstrings propack_*: o ETL tira os clientes do grupo do
+    # faturamento, mas não dos pedidos. Se mudar, as docstrings ficam erradas.
+    grupo = (6, 377, 1280, 8, 7, 2886)
+    marcadores = ", ".join(["%s"] * len(grupo))
+    n_fat_grupo = _escalar(
+        f"SELECT COUNT(*) FROM fato_faturamento WHERE sk_filial = %s "
+        f"AND sk_cliente IN ({marcadores})", (f, *grupo))
+    assert n_fat_grupo == 0, (
+        f"{n_fat_grupo} notas da PROPACK para empresas do grupo: o ETL mudou — "
+        "revise os avisos de propack_*_faturamento*"
+    )
+    n_ped_grupo = _escalar(
+        f"SELECT COUNT(*) FROM fato_pedidos WHERE sk_filial = %s "
+        f"AND sk_cliente IN ({marcadores})", (f, *grupo))
+    print(f"   faturamento sem clientes do grupo (premissa) ok; "
+          f"pedidos com clientes do grupo: {n_ped_grupo}")
+
+    # Ordens de produção.
+    ativas = ordens_producao(f, situacao="ativas", limite=500)
+    assert all(o["status_op"] in ("A", "P") for o in ativas), "situacao='ativas' trouxe C/F"
+    p1 = [o["num_op"] for o in ordens_producao(f, limite=3, offset=0)]
+    p2 = [o["num_op"] for o in ordens_producao(f, limite=3, offset=3)]
+    assert p1 and not set(p1) & set(p2), f"paginação de OPs repete: {p1} x {p2}"
+    print(f"   OPs ativas: {len(ativas)}; paginação ok ({p1} | {p2})")
+
+    ini_op = date(2025, 1, 1)
+    por_status = resumo_producao(f, ini_op, ANO_FIM, agrupar_por="status")
+    n_tool = sum(int(r["qtd_ops"]) for r in por_status)
+    n_sql = int(_escalar(
+        "SELECT COUNT(*) FROM fato_ordens_producao "
+        "WHERE sk_filial = %s AND dat_producao BETWEEN %s AND %s", (f, ini_op, ANO_FIM)))
+    assert n_tool == n_sql, f"resumo_producao: tool={n_tool} sql={n_sql}"
+    print(f"   resumo_producao por status: {n_tool} OPs = SQL direto ok "
+          f"{[(r['grupo'], r['qtd_ops']) for r in por_status]}")
+
+    # Premissa do filtro sk_produto nas OPs: cod_material == dim_produtos.sk_produto.
+    sem_produto = _escalar(
+        "SELECT COUNT(*) FROM fato_ordens_producao o "
+        "LEFT JOIN dim_produtos p ON p.sk_produto = o.cod_material "
+        "WHERE o.sk_filial = %s AND p.sk_produto IS NULL", (f,))
+    assert sem_produto == 0, f"{sem_produto} OPs com cod_material fora da dim_produtos"
+    print("   cod_material casa com dim_produtos.sk_produto (premissa) ok")
 
 
 if __name__ == "__main__":

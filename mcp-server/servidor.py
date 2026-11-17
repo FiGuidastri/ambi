@@ -1210,6 +1210,262 @@ def ndc_repasses(
     return {"total": len(linhas), "offset": max(0, offset), "repasses": _serializar(linhas)}
 
 
+# --- PROPACK (filial 63_1) ---------------------------------------------------
+# Mesma gold do ERP, escopo trocado: a filial inteira em vez do GRUPO_NEGOCIO.
+# A filial é constante do servidor (erp.FILIAL_PROPACK), nunca input do modelo.
+_AVISO_ESCOPO_PROPACK = (
+    "Escopo: TODA a filial PROPACK (63_1), todas as linhas de produto (tecido "
+    "TC/TL, alça, cadarço, PPH, masterbatch, CFN...) — o filtro BAG das tools "
+    "sem prefixo NÃO se aplica aqui. Não some com as tools sem prefixo: o BAG "
+    "(CFN-) da PROPACK aparece nas duas. Margem só onde o ERP tem custo (CPV): "
+    "tecido, alça e demais itens sem CPV vêm com margem NULA — não estime."
+)
+
+
+@mcp.tool()
+@auditar
+def propack_pedidos(
+    data_inicio: date,
+    data_fim: date,
+    apenas_pendentes: bool = False,
+    sk_cliente: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    sk_pedido: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """PROPACK (filial 63_1): pedidos emitidos num período (datas ISO), linha a linha.
+
+    Use para pedidos da PROPACK — inclusive o fornecimento às empresas do
+    grupo (a AMBBAG é a maior cliente). `apenas_pendentes=True` traz só status
+    PENDENTE. `sk_cliente`/`sk_produto` filtram (resolva antes com
+    buscar_cliente/buscar_produto); `sk_pedido` traz um pedido. `offset`
+    pagina. Para totais use propack_resumo_pedidos.
+    Campos e unidades iguais aos de pedidos_periodo: `qtd_faturada`,
+    `qtd_pendente`, `pct_atendimento` (FRAÇÃO), margens sobre a qtd PEDIDA,
+    `percentual_icms` em ponto percentual.
+    MARGEM: só nas linhas com custo (`vlr_total_cpv` preenchido — hoje só o
+    BAG/CFN-). Tecido, alça etc. vêm com margem NULA: o ERP não tem o custo
+    deles e a margem que grava é o preço inteiro. Não estime margem.
+    """
+    linhas = erp.pedidos_periodo(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        apenas_pendentes=apenas_pendentes,
+        sk_cliente=sk_cliente,
+        sk_produto=sk_produto,
+        sk_pedido=sk_pedido,
+        limite=_capar(limite),
+        offset=max(0, offset),
+        filial=erp.FILIAL_PROPACK,
+    )
+    return {
+        "total": len(linhas),
+        "offset": max(0, offset),
+        "escopo": _AVISO_ESCOPO_PROPACK,
+        "pedidos": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def propack_resumo_pedidos(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: Literal[
+        "produto", "linha", "negocio", "cliente", "vendedor", "status", "uf", "mes",
+    ] = "produto",
+    sk_cliente: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """PROPACK (filial 63_1): pedidos agregados num período (datas ISO).
+
+    Use para "quanto a PROPACK vendeu/forneceu", rankings e evolução mensal.
+    É a ÚNICA visão do fornecimento ao grupo (AMBBAG etc.): esses clientes não
+    estão no faturamento (ver propack_resumo_faturamento). Para "quanto já foi
+    entregue/faturado" desse fornecimento use `pct_atendimento` (qtd faturada
+    ÷ qtd pedida, FRAÇÃO) e `total_pendente`, e diga que é visão de pedido.
+    `agrupar_por`: produto, linha (de produto: TC, TL, ALCA, CADA, PPH-...),
+    negocio (TEXTIL/OUTROS/BAG/LINER), cliente, vendedor, status, uf ou mes.
+    Devolve por grupo: qtd de linhas, qtd total, valor do pedido, valor
+    pendente, margens (sobre a qtd PEDIDA), CPV e comissão. Percentuais
+    PONDERADOS em FRAÇÃO — recalcule a partir dos totais, nunca faça média.
+    MARGEM: só sobre as linhas com custo (CPV) — hoje só o BAG (CFN-); grupos
+    de tecido/alça vêm com margem NULA (o ERP não tem o custo; não estime).
+    `pct_margem_liquida` é sobre o valor das linhas COM margem, não do grupo.
+    `qtd_total` soma unidades de produtos diferentes: só é volume físico
+    agrupando por produto.
+    """
+    linhas = erp.resumo_pedidos(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        agrupar_por=agrupar_por,
+        sk_cliente=sk_cliente,
+        sk_produto=sk_produto,
+        limite=_capar(limite),
+        filial=erp.FILIAL_PROPACK,
+    )
+    return {
+        "total": len(linhas),
+        "agrupado_por": agrupar_por,
+        "escopo": _AVISO_ESCOPO_PROPACK,
+        "resumo": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def propack_faturamento_detalhe(
+    data_inicio: date,
+    data_fim: date,
+    sk_cliente: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    sk_pedido: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """PROPACK (filial 63_1): notas fiscais num período (datas ISO), nota a nota.
+
+    ATENÇÃO: NÃO contém o faturamento para empresas do grupo (AMBBAG, GW BAG,
+    PROPACK Brasil...) — o ETL exclui esses clientes do faturamento. Mostra só
+    vendas a terceiros. Para o fornecimento ao grupo use propack_pedidos.
+    Filtros opcionais por cliente/produto; `sk_pedido` traz as notas de um
+    pedido (`sk_pedido_origem`). `offset` pagina. Campos iguais aos de
+    faturamento_detalhe: receita líquida é `vlr_receita_liquida` (NÃO
+    `vlr_faturado`, que é bruto − IPI); margem do pedido de origem
+    proporcional à quantidade da nota — só nas notas com custo
+    (`vlr_total_cpv`, hoje só BAG/CFN-); nas demais vem NULA.
+    """
+    linhas = erp.faturamento_detalhe(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        sk_cliente=sk_cliente,
+        sk_produto=sk_produto,
+        sk_pedido=sk_pedido,
+        limite=_capar(limite),
+        offset=max(0, offset),
+        filial=erp.FILIAL_PROPACK,
+    )
+    return {
+        "total": len(linhas),
+        "offset": max(0, offset),
+        "escopo": _AVISO_ESCOPO_PROPACK,
+        "aviso": "Sem as vendas a empresas do grupo (excluídas no ETL).",
+        "faturamentos": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def propack_resumo_faturamento(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: Literal[
+        "produto", "linha", "negocio", "cliente", "vendedor", "uf", "mes",
+    ] = "produto",
+    sk_cliente: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """PROPACK (filial 63_1): faturamento agregado num período (datas ISO).
+
+    ATENÇÃO: só VENDAS A TERCEIROS. O faturamento para empresas do grupo
+    (AMBBAG, GW BAG, PROPACK Brasil...) — a maior parte do negócio da
+    PROPACK — NÃO está aqui: o ETL exclui esses clientes do faturamento. Ao
+    responder "quanto a PROPACK faturou", diga isso e complemente com
+    propack_resumo_pedidos (visão de pedido do fornecimento ao grupo).
+    `agrupar_por`: produto, linha, negocio (TEXTIL/OUTROS/BAG/LINER), cliente,
+    vendedor, uf ou mes. Campos iguais aos de resumo_faturamento: receita
+    líquida é `total_receita_liquida`; tributos e margem do faturado;
+    `pct_margem*` PONDERADOS em FRAÇÃO sobre as notas com margem;
+    `faturado_sem_margem` = R$ das notas sem margem. Margem só nas notas com
+    custo (CPV) — hoje só o BAG (CFN-); o resto cai em `faturado_sem_margem`,
+    que na PROPACK é a maior parte: diga isso ao citar margem.
+    """
+    linhas = erp.resumo_faturamento(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        agrupar_por=agrupar_por,
+        sk_cliente=sk_cliente,
+        sk_produto=sk_produto,
+        limite=_capar(limite),
+        filial=erp.FILIAL_PROPACK,
+    )
+    return {
+        "total": len(linhas),
+        "agrupado_por": agrupar_por,
+        "escopo": _AVISO_ESCOPO_PROPACK,
+        "aviso": "Sem as vendas a empresas do grupo (excluídas no ETL).",
+        "resumo": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def propack_ordens_producao(
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    situacao: Optional[Literal["ativas", "encerradas"]] = None,
+    sk_produto: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """PROPACK (filial 63_1): ordens de produção (OPs), uma a uma, mais recentes primeiro.
+
+    Use para "o que está em produção", "OPs abertas", "o que foi programado de
+    tal tecido". Período (datas ISO) sobre a data PROGRAMADA de produção;
+    histórico só desde 01/01/2025. `situacao`: 'ativas' (status A/P) ou
+    'encerradas' (C/F); sem filtro traz todas. `sk_produto` filtra o material
+    (resolva com buscar_produto). `offset` pagina. Dado quase em tempo real.
+    `qtd_produzir` é a quantidade PROGRAMADA (não o produzido apontado) e a
+    base não traz a unidade de medida — não some OPs de materiais diferentes.
+    """
+    linhas = erp.ordens_producao(
+        filial=erp.FILIAL_PROPACK,
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        situacao=situacao,
+        sk_produto=sk_produto,
+        limite=_capar(limite),
+        offset=max(0, offset),
+    )
+    return {"total": len(linhas), "offset": max(0, offset), "ordens": _serializar(linhas)}
+
+
+@mcp.tool()
+@auditar
+def propack_resumo_producao(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: Literal["material", "linha", "negocio", "status", "mes"] = "material",
+    situacao: Optional[Literal["ativas", "encerradas"]] = None,
+    sk_produto: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """PROPACK (filial 63_1): ordens de produção agregadas num período (datas ISO).
+
+    Use para "quanto foi programado por tecido/mês", "quantas OPs abertas".
+    `agrupar_por`: material, linha (TC, TL, ALCA, CADA...), negocio, status
+    ou mes. Devolve por grupo: `qtd_ops`, `ativas` (A/P), `encerradas` (C/F),
+    `qtd_programada` (Σ quantidade PROGRAMADA, não produzida),
+    `materiais_distintos` e 1ª/última data programada. Sem unidade de medida
+    na base: com `materiais_distintos` > 1 a `qtd_programada` soma unidades
+    diferentes e NÃO é volume — cite contagem de OPs nesse caso.
+    Histórico só desde 01/01/2025.
+    """
+    linhas = erp.resumo_producao(
+        filial=erp.FILIAL_PROPACK,
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        agrupar_por=agrupar_por,
+        situacao=situacao,
+        sk_produto=sk_produto,
+        limite=_capar(limite),
+    )
+    return {"total": len(linhas), "agrupado_por": agrupar_por, "resumo": _serializar(linhas)}
+
+
 # --- App / inicialização -----------------------------------------------------
 app = mcp.streamable_http_app()
 app.add_middleware(BearerAuthMiddleware, token=TOKEN)

@@ -2,6 +2,7 @@
 
 from .conexao import obter_cursor, testar_conexao
 from .repositorio import (
+    FILIAL_PROPACK,
     amostras_faturadas,
     amostras_pedidos,
     buscar_cliente_por_nome,
@@ -17,10 +18,12 @@ from .repositorio import (
     listar_cotacoes,
     listar_faturamento,
     listar_pedidos,
+    ordens_producao,
     pedidos_periodo,
     resumo_cotacoes,
     resumo_faturamento,
     resumo_pedidos,
+    resumo_producao,
 )
 
 __all__ = [
@@ -49,4 +52,8 @@ __all__ = [
     # CRM de ações comerciais (vw_crm_acoes / _sdr / _vendedor)
     "crm_acoes",
     "crm_resumo_acoes",
+    # escopo por filial (PROPACK) e ordens de produção
+    "FILIAL_PROPACK",
+    "ordens_producao",
+    "resumo_producao",
 ]

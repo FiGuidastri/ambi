@@ -58,10 +58,11 @@ VPS Hostgator (grupoamb.app.br)
 - [x] Conexão MySQL validada de ponta a ponta (TCP + login + leitura)
 - [x] Schema da camada gold mapeado (22 tabelas, modelo dimensional)
 - [x] Camada erp/ (repositório base) — consultas parametrizadas validadas, smoke test passando
-- [x] MCP server (24 tools: 15 ERP + 8 NDC + 1 busca semântica, porta 8011, serviço NSSM `ambi-mcp-server`, bearer obrigatório)
+- [x] MCP server (30 tools: 15 ERP + 6 PROPACK + 8 NDC + 1 busca semântica, porta 8011, serviço NSSM `ambi-mcp-server`, bearer obrigatório)
 - [x] Acesso externo: túnel reverso SSH p/ VPS + `mcp.grupoamb.app.br` (serviço `ambi-tunel`; ver docs/acesso-externo.md)
 - [x] IP fixo da VM — não é mais necessário (túnel é outbound)
-- [x] Conector Claude Cowork vinculado e sincronizado (as 24 tools aparecem — conferido em 05/11/2026).
+- [x] Conector Claude Cowork vinculado e sincronizado (as 30 tools aparecem, com as 6 `propack_*` —
+  conferido em 17/11/2026).
   Tool nova/renomeada só aparece após restart do `ambi-mcp-server` **e** re-sincronizar o conector
 - [x] Pipeline de ingestão (Fase 2.1) — porta 8010, `/ingest` `/health` `/stats`,
   chunking, dedup SHA-256, embeddings bge-m3 → ChromaDB; **serviço NSSM `ambi-pipeline` Running** (auto-start)
@@ -240,7 +241,7 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
   validada contra o dict whitelist `_GRUPOS_FATURAMENTO` (as expressões SQL são
   literais fixas, nunca input).
 - `servidor.py` — FastMCP em transport **streamable-http**. Importa o pacote
-  `erp` (+ `ndc` p/ o laticínio, + `busca` p/ a semântica) e expõe **24 tools**.
+  `erp` (+ `ndc` p/ o laticínio, + `busca` p/ a semântica) e expõe **30 tools**.
   Não fala com nenhum modelo nem usa chave Anthropic. Inventário das tools:
   - **Resolvers** (nome → sk): `buscar_cliente`, `buscar_vendedor`, `buscar_produto`.
   - **Cotações**: `cotacoes_abertas` (só abertas, por temperatura),
@@ -254,6 +255,11 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
     todas|sdr|vendedor. Pegadinhas na seção do schema (os escopos sdr e
     vendedor se sobrepõem — não somar).
   - **Conhecimento**: `buscar_conhecimento` (semântica no ChromaDB, não ERP).
+  - **PROPACK** (prefixo `propack_*`, 6 tools — filial 63_1, mesma gold do
+    ERP com escopo de filial): `propack_pedidos`/`propack_resumo_pedidos`,
+    `propack_faturamento_detalhe`/`propack_resumo_faturamento`,
+    `propack_ordens_producao`/`propack_resumo_producao`. Pegadinhas na seção
+    própria abaixo.
   - **Nata do Campo** (prefixo `ndc_*`, 8 tools): universo SEPARADO do ERP —
     outra empresa, outros schemas, outros produtos. Ver seção própria abaixo.
   - Filtros por cliente/vendedor/produto/**segmento (de produto)** são
@@ -307,6 +313,42 @@ critérios diferentes — **não comparáveis 1:1**. E com o filtro de produto a
 o `LEFT JOIN dim_produtos` passa a se comportar como `INNER JOIN` (linhas sem
 produto resolvido caem). Ao escrever consultas novas, replique essa escolha de
 coluna por tabela.
+
+## PROPACK (filial 63_1) — escopo de filial na gold do ERP
+
+Adicionada em 17/11/2026. A PROPACK (COD_EMPRESA 63 + COD_FILIAL 1) já está
+na gold (`sk_filial = '63_1'`); não há ETL novo. Fabrica tecido (TC/TL), fio
+DTEX, alça, cadarço, bobina e resinas para as empresas do grupo. As consultas
+são as do `erp/repositorio.py` com o kwarg `filial` (constante
+`FILIAL_PROPACK`, nunca input do modelo): com `filial`, o escopo é a filial
+inteira e o `GRUPO_NEGOCIO` **não** se aplica (`_aplicar_escopo`). Sem
+`filial`, o SQL das tools BAG é o mesmo de antes (o smoke test 32 confere).
+
+Pegadinhas (confirmadas contra os dados em 17/11/2026):
+- **O faturamento não tem os clientes do grupo.** O ETL do lakehouse
+  (`consultas/faturamento.sql`) exclui `COD_CLIENTE` 6, 377, 1280, 8, 7, 2886
+  (PROPACK Brasil, AMBBAG ×2, Veneto, Vera Food, GW BAG); o de pedidos só
+  exclui 6 e 377. A AMBBAG (sk 1280) responde por ~88% do valor de pedidos da
+  PROPACK desde 2025 e está **só nos pedidos**. Por isso as tools de
+  faturamento avisam "só terceiros" e o fornecimento ao grupo se lê pelo
+  `pct_atendimento` dos pedidos. O smoke test falha se o ETL mudar isso.
+- **Margem sem custo.** Nas linhas TEXTIL/OUTROS da PROPACK o ERP não traz
+  CPV e grava `vlr_unit_mc == vlr_liquido_unit` (margem ≈ 80% = preço
+  inteiro). No escopo de filial, `_margem()` anula a margem onde
+  `vlr_total_cpv` é nulo — hoje só o BAG (CFN-) da PROPACK tem margem. A regra
+  **não** vale para o escopo BAG: há 1.484 linhas BAG antigas sem CPV com
+  margem calculada pelo ERP.
+- **O BAG da PROPACK (CFN-) aparece nas duas famílias** de tools (BAG e
+  `propack_*`): nunca somar.
+- **Ordens de produção** (`fato_ordens_producao`, escrita pelo
+  `ETLLakehouseOP` quase em tempo real e compartilhada com o app de corte):
+  grão OP (`num_op` PK), janela só desde 01/01/2025. `qtd_produzir` é a
+  quantidade **programada** e não tem unidade de medida — o resumo devolve
+  `materiais_distintos`; com mais de 1, a soma não é volume. `status_op`:
+  A/P ativas, C/F encerradas, há nulos (o significado exato de P e C não está
+  documentado na origem). `cod_material` == `dim_produtos.sk_produto` (100%).
+- Cotações (5) e amostras (109) da PROPACK ficaram de fora de propósito
+  (volume irrelevante).
 
 ## Nata do Campo (NDC) — laticínio, universo separado do ERP
 
@@ -559,6 +601,20 @@ Progresso em `estado/backfill.json`.
 - ChromaDB escuta **só em `::1`** (IPv6 loopback): use `localhost:8012`;
   `127.0.0.1:8012` recusa conexão e parece queda. Ollama e pipeline, ao
   contrário, escutam em `127.0.0.1`.
+- **O app de bandeja do Ollama (`ollama app.exe`) não pode rodar** (incidente
+  de 05 a 17/11/2026). Ele se auto-atualiza: em 05/11 o instalador apagou
+  `lib\ollama` (onde fica o `llama-server.exe`), não conseguiu trocar o
+  `ollama.exe` em uso pelo `ambi-ollama`, abortou e a reversão não restaurou a
+  pasta. Desde então todo `/api/embed` deu 500 "llama-server binary not
+  found": ingestão do WhatsApp e `buscar_conhecimento` fora por 12 dias (a
+  outbox segurou 260 janelas, sem perda). Além disso, o app sobe um
+  `ollama serve` próprio na 11434, que impede o serviço de subir. O atalho
+  saiu do Startup (guardado em `%LOCALAPPDATA%\Ollama\Ollama.lnk.desativado`).
+  Para atualizar o Ollama: parar o serviço, rodar
+  `OllamaSetup.exe /VERYSILENT /NORESTART /SUPPRESSMSGBOXES`, matar
+  `ollama app`/`ollama` (o instalador abre o app) e religar o serviço.
+  Sintoma rápido: `GET /health` do pipeline fica 200, mas o
+  `ingestao.smoke_test` falha no embed.
 
 ## Documentação de apoio
 

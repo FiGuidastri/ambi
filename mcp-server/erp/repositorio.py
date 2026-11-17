@@ -53,6 +53,16 @@ Campos de margem/comissão/tributos (gold desde 05/11/2026, ETL c1c2eae):
       nula = custo desconhecido (a linha sai do denominador); `qtd_faturada`
       nula = nada faturado ainda (sempre com pendente = pedido; conta como 0).
 
+Escopo por FILIAL (PROPACK, desde 17/11/2026): pedidos, faturamento e ordens
+de produção aceitam `filial` (sk_filial, ex.: '63_1' = PROPACK). Com `filial`,
+o escopo é a filial inteira — todas as linhas de produto — e o GRUPO_NEGOCIO
+NÃO se aplica (a PROPACK é quase toda TEXTIL/OUTROS; com o filtro BAG ela
+sumiria). Sem `filial`, o comportamento é o original (escopo GRUPO_NEGOCIO).
+Pegadinha da PROPACK: o ETL tira do fato_faturamento os clientes do grupo
+(COD_CLIENTE 6, 377, 1280, 8, 7, 2886: AMBBAG, GW BAG, PROPACK Brasil...), mas
+o fato_pedidos só exclui 6 e 377 — então o fornecimento à AMBBAG (sk 1280, a
+maior parte do valor da PROPACK) está nos pedidos e NÃO está no faturamento.
+
 Estas são as consultas-BASE (genéricas, com filtros opcionais). As tools
 especializadas do MCP (cotacoes_abertas, pedidos_periodo, resumo_faturamento)
 serão construídas sobre estas em etapa seguinte.
@@ -72,6 +82,52 @@ logger = logging.getLogger("erp.repositorio")
 
 # Limite padrão de linhas devolvidas, para evitar respostas gigantes ao MCP.
 LIMITE_PADRAO = 200
+
+# sk_filial da PROPACK (COD_EMPRESA 63 + COD_FILIAL 1). Constante do servidor,
+# nunca input do modelo — as tools propack_* a passam fixa em `filial`.
+FILIAL_PROPACK = "63_1"
+
+JOIN_PRODUTO = "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"
+
+
+def _aplicar_escopo(
+    filial: Optional[str],
+    clausulas: list[str],
+    params: list[Any],
+) -> bool:
+    """Escopo do agente nas fatos SEM coluna `negocio` (pedidos/faturamento).
+
+    Com `filial`: filtra f.sk_filial e NÃO aplica GRUPO_NEGOCIO (a filial é o
+    escopo inteiro). Sem `filial`: escopo original, GRUPO_NEGOCIO via
+    dim_produtos.grupo_negocio. Devolve True se a cláusula usa o alias `p`,
+    para o chamador garantir o JOIN com dim_produtos.
+    """
+    if filial is not None:
+        clausulas.append("f.sk_filial = %s")
+        params.append(filial)
+        return False
+    if GRUPO_NEGOCIO:
+        # fato_pedidos/fato_faturamento NÃO têm coluna `negocio`; só dá para
+        # escopar pela classificação do produto. Ver nota no docstring do módulo.
+        clausulas.append("p.grupo_negocio = %s")
+        params.append(GRUPO_NEGOCIO)
+        return True
+    return False
+
+
+def _margem(coluna: str, filial: Optional[str]) -> str:
+    """Expressão SQL de um campo de margem, conforme o escopo.
+
+    No escopo de filial, a margem só vale onde o ERP tem custo (CPV): nas
+    linhas TEXTIL/OUTROS da PROPACK o `vlr_total_cpv` é nulo e o ERP grava
+    margem = preço líquido (vlr_unit_mc == vlr_liquido_unit, ~80% do pedido)
+    — reportar isso seria inventar rentabilidade. Sem filial (escopo
+    GRUPO_NEGOCIO) a expressão é a coluna crua, como sempre foi: há linhas BAG
+    antigas sem CPV cuja margem o ERP calculou, e elas não podem sumir.
+    """
+    if filial is None:
+        return f"f.{coluna}"
+    return f"CASE WHEN f.vlr_total_cpv IS NOT NULL THEN f.{coluna} END"
 
 
 def _meses_atras(d: date, meses: int) -> date:
@@ -113,6 +169,7 @@ def listar_pedidos(
     sk_pedido: Optional[int] = None,
     limite: int = LIMITE_PADRAO,
     offset: int = 0,
+    filial: Optional[str] = None,
 ) -> list[dict]:
     """Consulta base de pedidos (fato_pedidos) com dimensões resolvidas.
 
@@ -120,7 +177,8 @@ def listar_pedidos(
     `segmento` filtra pelo segmento DO PRODUTO (dim_produtos.segmento);
     `sk_pedido` traz as linhas de um pedido. `offset` pagina (use com `limite`
     para varrer além do teto por chamada). Resolva nomes em sk_* antes com
-    buscar_*_por_nome.
+    buscar_*_por_nome. `filial` troca o escopo GRUPO_NEGOCIO pela filial
+    (ver _aplicar_escopo).
     """
     clausulas: list[str] = []
     params: list[Any] = []
@@ -144,11 +202,7 @@ def listar_pedidos(
     if status is not None:
         clausulas.append("f.status_pedido = %s")
         params.append(status)
-    if GRUPO_NEGOCIO:
-        # fato_pedidos NÃO tem coluna `negocio`; só dá para escopar pela
-        # classificação do produto. Ver nota no docstring do módulo.
-        clausulas.append("p.grupo_negocio = %s")
-        params.append(GRUPO_NEGOCIO)
+    _aplicar_escopo(filial, clausulas, params)  # JOIN com dim_produtos é fixo aqui
 
     where = f"WHERE {' AND '.join(clausulas)}" if clausulas else ""
     params.append(limite)
@@ -173,12 +227,13 @@ def listar_pedidos(
             f.vlr_liquido_unit,
             f.vlr_total_pedido,
             f.vlr_total_pendente,
-            f.vlr_unit_mc,
-            f.vlr_total_margem,
-            f.vlr_total_margem_liquida,
-            f.pct_margem_liquida,
-            f.vlr_total_margem_pendente,
-            f.vlr_total_margem_liquida_pendente,
+            {_margem("vlr_unit_mc", filial)} AS vlr_unit_mc,
+            {_margem("vlr_total_margem", filial)} AS vlr_total_margem,
+            {_margem("vlr_total_margem_liquida", filial)} AS vlr_total_margem_liquida,
+            {_margem("pct_margem_liquida", filial)} AS pct_margem_liquida,
+            {_margem("vlr_total_margem_pendente", filial)} AS vlr_total_margem_pendente,
+            {_margem("vlr_total_margem_liquida_pendente", filial)}
+                AS vlr_total_margem_liquida_pendente,
             f.vlr_total_cpv,
             f.custo_frete_unit,
             f.vlr_comissao_unit,
@@ -313,13 +368,15 @@ def listar_faturamento(
     sk_pedido: Optional[int] = None,
     limite: int = LIMITE_PADRAO,
     offset: int = 0,
+    filial: Optional[str] = None,
 ) -> list[dict]:
     """Consulta base de faturamento (fato_faturamento) com dimensões resolvidas.
 
     Período usa data_faturamento. Filtros opcionais e combináveis; `segmento`
     filtra pelo segmento DO PRODUTO (dim_produtos.segmento); `sk_pedido` traz
     as notas de um pedido (sk_pedido_origem, indexado); `offset` pagina.
-    Resolva nomes em sk_* antes com buscar_*_por_nome.
+    Resolva nomes em sk_* antes com buscar_*_por_nome. `filial` troca o
+    escopo GRUPO_NEGOCIO pela filial (ver _aplicar_escopo).
     """
     clausulas: list[str] = []
     params: list[Any] = []
@@ -340,11 +397,7 @@ def listar_faturamento(
     if segmento is not None:
         clausulas.append("p.segmento = %s")
         params.append(segmento)
-    if GRUPO_NEGOCIO:
-        # fato_faturamento NÃO tem coluna `negocio`; só dá para escopar pela
-        # classificação do produto. Ver nota no docstring do módulo.
-        clausulas.append("p.grupo_negocio = %s")
-        params.append(GRUPO_NEGOCIO)
+    _aplicar_escopo(filial, clausulas, params)  # JOIN com dim_produtos é fixo aqui
 
     where = f"WHERE {' AND '.join(clausulas)}" if clausulas else ""
     params.append(limite)
@@ -373,8 +426,8 @@ def listar_faturamento(
             f.vlr_frete,
             f.percentual_comissao,
             f.vlr_total_cpv,
-            f.vlr_total_margem,
-            f.vlr_total_margem_liquida,
+            {_margem("vlr_total_margem", filial)} AS vlr_total_margem,
+            {_margem("vlr_total_margem_liquida", filial)} AS vlr_total_margem_liquida,
             f.custo_operacional,
             f.vlr_comissao_unit,
             f.tipo_operacao,
@@ -535,14 +588,15 @@ def pedidos_periodo(
     sk_pedido: Optional[int] = None,
     limite: int = LIMITE_PADRAO,
     offset: int = 0,
+    filial: Optional[str] = None,
 ) -> list[dict]:
     """Pedidos emitidos num período (data_emissao). Wrapper sobre listar_pedidos.
 
     O período é obrigatório (é o propósito da tool). `apenas_pendentes=True`
     filtra status_pedido = 'PENDENTE' — útil para "o que ainda não foi
     atendido". Filtros de cliente/vendedor/produto/`segmento` (de produto)/
-    `sk_pedido` são opcionais; `offset` pagina. Herda o escopo GRUPO_NEGOCIO
-    de listar_pedidos.
+    `sk_pedido` são opcionais; `offset` pagina. Herda de listar_pedidos o
+    escopo: GRUPO_NEGOCIO, ou a `filial` quando informada.
     """
     return listar_pedidos(
         data_inicio=data_inicio,
@@ -555,6 +609,7 @@ def pedidos_periodo(
         sk_pedido=sk_pedido,
         limite=limite,
         offset=offset,
+        filial=filial,
     )
 
 
@@ -577,6 +632,7 @@ _GRUPOS_FATURAMENTO: dict[str, tuple[str, str]] = {
                 "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"),
     "linha": ("p.linha_produto",
               "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"),
+    "negocio": ("p.grupo_negocio", JOIN_PRODUTO),
     "uf": ("f.uf", ""),
     "mes": ("DATE_FORMAT(f.data_faturamento, '%%Y-%%m')", ""),
 }
@@ -591,6 +647,7 @@ def resumo_faturamento(
     sk_produto: Optional[int] = None,
     segmento: Optional[str] = None,
     limite: int = LIMITE_PADRAO,
+    filial: Optional[str] = None,
 ) -> list[dict]:
     """Faturamento agregado num período, somando quantidade e vlr_faturado.
 
@@ -607,7 +664,7 @@ def resumo_faturamento(
     Filtros opcionais por
     cliente/vendedor/produto e `segmento` (do produto). Respeita GRUPO_NEGOCIO
     via dim_produtos.grupo_negocio (a fato de faturamento não tem coluna
-    `negocio` própria — ver nota do módulo).
+    `negocio` própria — ver nota do módulo), ou a `filial` quando informada.
     """
     if agrupar_por not in _GRUPOS_FATURAMENTO:
         raise ValueError(
@@ -633,21 +690,18 @@ def resumo_faturamento(
         clausulas.append("f.sk_produto = %s")
         params.append(sk_produto)
     if segmento is not None:
-        join_produto = "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"
-        if join_produto not in joins:
-            joins.append(join_produto)
+        if JOIN_PRODUTO not in joins:
+            joins.append(JOIN_PRODUTO)
         clausulas.append("p.segmento = %s")
         params.append(segmento)
 
-    if GRUPO_NEGOCIO:
-        join_produto = "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"
-        if join_produto not in joins:
-            joins.append(join_produto)
-        clausulas.append("p.grupo_negocio = %s")
-        params.append(GRUPO_NEGOCIO)
+    if _aplicar_escopo(filial, clausulas, params) and JOIN_PRODUTO not in joins:
+        joins.append(JOIN_PRODUTO)
 
     params.append(limite)
     joins_sql = "\n        ".join(joins)
+    m = _margem("vlr_total_margem", filial)
+    ml = _margem("vlr_total_margem_liquida", filial)
 
     sql = f"""
         SELECT
@@ -665,16 +719,16 @@ def resumo_faturamento(
             ROUND(SUM(f.vlr_cofins), 2)          AS total_cofins,
             ROUND(SUM(f.vlr_frete), 2)           AS total_frete,
             ROUND(SUM(f.vlr_total_cpv), 2)            AS total_cpv,
-            ROUND(SUM(f.vlr_total_margem), 2)         AS total_margem,
-            ROUND(SUM(f.vlr_total_margem_liquida), 2) AS total_margem_liquida,
+            ROUND(SUM({m}), 2)         AS total_margem,
+            ROUND(SUM({ml}), 2) AS total_margem_liquida,
             ROUND(SUM(f.quantidade * f.vlr_comissao_unit), 2) AS total_comissao,
-            ROUND(SUM(f.vlr_total_margem)
-                  / NULLIF(SUM(CASE WHEN f.vlr_total_margem IS NOT NULL
+            ROUND(SUM({m})
+                  / NULLIF(SUM(CASE WHEN {m} IS NOT NULL
                                     THEN f.vlr_faturado END), 0), 4) AS pct_margem,
-            ROUND(SUM(f.vlr_total_margem_liquida)
-                  / NULLIF(SUM(CASE WHEN f.vlr_total_margem_liquida IS NOT NULL
+            ROUND(SUM({ml})
+                  / NULLIF(SUM(CASE WHEN {ml} IS NOT NULL
                                     THEN f.vlr_faturado END), 0), 4) AS pct_margem_liquida,
-            ROUND(COALESCE(SUM(CASE WHEN f.vlr_total_margem IS NULL
+            ROUND(COALESCE(SUM(CASE WHEN {m} IS NULL
                                     THEN f.vlr_faturado END), 0), 2) AS faturado_sem_margem
         FROM fato_faturamento f
         {joins_sql}
@@ -735,6 +789,7 @@ def faturamento_detalhe(
     sk_pedido: Optional[int] = None,
     limite: int = LIMITE_PADRAO,
     offset: int = 0,
+    filial: Optional[str] = None,
 ) -> list[dict]:
     """Faturamento NOTA A NOTA num período (data_faturamento).
 
@@ -743,7 +798,7 @@ def faturamento_detalhe(
     proporcional), não o agregado do resumo_faturamento. Filtros opcionais por
     cliente/vendedor/produto/`segmento` (de produto)/`sk_pedido` (notas de um
     pedido); `offset` pagina. Herda o escopo GRUPO_NEGOCIO
-    (dim_produtos.grupo_negocio).
+    (dim_produtos.grupo_negocio), ou a `filial` quando informada.
     """
     return listar_faturamento(
         data_inicio=data_inicio,
@@ -755,6 +810,7 @@ def faturamento_detalhe(
         sk_pedido=sk_pedido,
         limite=limite,
         offset=offset,
+        filial=filial,
     )
 
 
@@ -773,6 +829,7 @@ _GRUPOS_PEDIDOS: dict[str, tuple[str, str]] = {
                 "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"),
     "linha": ("p.linha_produto",
               "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"),
+    "negocio": ("p.grupo_negocio", JOIN_PRODUTO),
     "status": ("f.status_pedido", ""),
     "uf": ("f.uf", ""),
     "mes": ("DATE_FORMAT(f.data_emissao, '%%Y-%%m')", ""),
@@ -788,6 +845,7 @@ def resumo_pedidos(
     sk_produto: Optional[int] = None,
     segmento: Optional[str] = None,
     limite: int = LIMITE_PADRAO,
+    filial: Optional[str] = None,
 ) -> list[dict]:
     """Pedidos agregados num período (data_emissao), somando valor e quantidade.
 
@@ -799,7 +857,7 @@ def resumo_pedidos(
     (fração), do maior valor para o menor.
     Filtros opcionais por cliente/vendedor/produto e `segmento` (do produto).
     Escopo GRUPO_NEGOCIO via dim_produtos.grupo_negocio (fato_pedidos não tem
-    `negocio` próprio).
+    `negocio` próprio), ou a `filial` quando informada.
     """
     if agrupar_por not in _GRUPOS_PEDIDOS:
         raise ValueError(
@@ -825,21 +883,17 @@ def resumo_pedidos(
         clausulas.append("f.sk_produto = %s")
         params.append(sk_produto)
     if segmento is not None:
-        join_produto = "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"
-        if join_produto not in joins:
-            joins.append(join_produto)
+        if JOIN_PRODUTO not in joins:
+            joins.append(JOIN_PRODUTO)
         clausulas.append("p.segmento = %s")
         params.append(segmento)
 
-    if GRUPO_NEGOCIO:
-        join_produto = "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"
-        if join_produto not in joins:
-            joins.append(join_produto)
-        clausulas.append("p.grupo_negocio = %s")
-        params.append(GRUPO_NEGOCIO)
+    if _aplicar_escopo(filial, clausulas, params) and JOIN_PRODUTO not in joins:
+        joins.append(JOIN_PRODUTO)
 
     params.append(limite)
     joins_sql = "\n        ".join(joins)
+    ml = _margem("vlr_total_margem_liquida", filial)
 
     sql = f"""
         SELECT
@@ -848,14 +902,16 @@ def resumo_pedidos(
             ROUND(SUM(f.qtd_pedido), 2)          AS qtd_total,
             ROUND(SUM(f.vlr_total_pedido), 2)    AS total_pedido,
             ROUND(SUM(f.vlr_total_pendente), 2)  AS total_pendente,
-            ROUND(SUM(f.vlr_total_margem), 2)    AS total_margem,
-            ROUND(SUM(f.vlr_total_margem_liquida), 2)          AS total_margem_liquida,
+            ROUND(SUM({_margem("vlr_total_margem", filial)}), 2)    AS total_margem,
+            ROUND(SUM({ml}), 2)          AS total_margem_liquida,
             ROUND(SUM(f.vlr_total_cpv), 2)                     AS total_cpv,
             ROUND(SUM(f.qtd_pedido * f.vlr_comissao_unit), 2)  AS total_comissao,
-            ROUND(SUM(f.vlr_total_margem_pendente), 2)         AS total_margem_pendente,
-            ROUND(SUM(f.vlr_total_margem_liquida_pendente), 2) AS total_margem_liquida_pendente,
-            ROUND(SUM(f.vlr_total_margem_liquida)
-                  / NULLIF(SUM(CASE WHEN f.vlr_total_margem_liquida IS NOT NULL
+            ROUND(SUM({_margem("vlr_total_margem_pendente", filial)}), 2)
+                AS total_margem_pendente,
+            ROUND(SUM({_margem("vlr_total_margem_liquida_pendente", filial)}), 2)
+                AS total_margem_liquida_pendente,
+            ROUND(SUM({ml})
+                  / NULLIF(SUM(CASE WHEN {ml} IS NOT NULL
                                     THEN f.vlr_total_pedido END), 0), 4) AS pct_margem_liquida,
             ROUND(SUM(COALESCE(f.qtd_faturada, 0))
                   / NULLIF(SUM(f.qtd_pedido), 0), 4)                     AS pct_atendimento
@@ -1587,6 +1643,163 @@ def crm_resumo_acoes(
         WHERE {' AND '.join(clausulas)}
         GROUP BY grupo
         ORDER BY {ordem}
+        LIMIT %s
+    """
+    with obter_cursor() as cursor:
+        cursor.execute(sql, params)
+        return cursor.fetchall()
+
+
+# --- Ordens de produção (fato_ordens_producao) --------------------------------
+#
+# Tabela escrita pelo ETLLakehouseOP (C:\ETL\lakehouse_tracking\etl_op.py,
+# ciclo de segundos) e COMPARTILHADA com o app de corte. Grão: uma OP (num_op é
+# PK). Janela do ETL: dat_producao >= 2025-01-01 — não há histórico anterior.
+# Pegadinhas (confirmadas contra os dados em 17/11/2026, filial 63_1):
+#   - `qtd_produzir` é a quantidade PROGRAMADA da OP, não o produzido apontado,
+#     e a base NÃO traz unidade de medida: somar entre materiais diferentes
+#     (tecido, alça, cadarço, bobina) mistura unidades. Por isso o resumo
+#     devolve `materiais_distintos` — com mais de 1, a soma não é volume físico.
+#   - `status_op`: A e P = ativas (critério do app de corte); C e F =
+#     encerradas; há nulos. O significado exato de P e C não está documentado
+#     na origem — por isso o filtro é por situação (ativas|encerradas).
+#   - `cod_material` == dim_produtos.sk_produto (100% das OPs da 63_1 casam):
+#     o filtro por produto usa o mesmo sk_produto de buscar_produto_por_nome.
+#   - `dat_producao` é a data programada; `dat_carga` é a da última carga ETL.
+
+_STATUS_OP: dict[str, tuple[str, ...]] = {
+    "ativas": ("A", "P"),
+    "encerradas": ("C", "F"),
+}
+
+JOIN_PRODUTO_OP = "LEFT JOIN dim_produtos p ON p.sk_produto = f.cod_material"
+
+
+def _where_ordens_producao(
+    filial: str,
+    data_inicio: Optional[date],
+    data_fim: Optional[date],
+    situacao: Optional[str],
+    sk_produto: Optional[int],
+) -> tuple[list[str], list[Any]]:
+    """Cláusulas WHERE comuns ao detalhe e ao resumo de ordens de produção."""
+    if situacao is not None and situacao not in _STATUS_OP:
+        raise ValueError(
+            f"situacao inválida: {situacao!r}. Opções: {sorted(_STATUS_OP)}"
+        )
+    clausulas: list[str] = ["f.sk_filial = %s"]
+    params: list[Any] = [filial]
+    _aplicar_periodo("dat_producao", data_inicio, data_fim, clausulas, params)
+    if situacao is not None:
+        status = _STATUS_OP[situacao]
+        clausulas.append(f"f.status_op IN ({', '.join(['%s'] * len(status))})")
+        params.extend(status)
+    if sk_produto is not None:
+        clausulas.append("f.cod_material = %s")
+        params.append(sk_produto)
+    return clausulas, params
+
+
+def ordens_producao(
+    filial: str,
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    situacao: Optional[str] = None,
+    sk_produto: Optional[int] = None,
+    limite: int = LIMITE_PADRAO,
+    offset: int = 0,
+) -> list[dict]:
+    """Ordens de produção de uma filial, OP a OP (mais recentes primeiro).
+
+    Período sobre dat_producao (data programada). `situacao`: 'ativas' (A/P)
+    ou 'encerradas' (C/F); None traz todas, inclusive status nulo.
+    `sk_produto` filtra o material (== cod_material). `offset` pagina.
+    """
+    clausulas, params = _where_ordens_producao(
+        filial, data_inicio, data_fim, situacao, sk_produto
+    )
+    params.append(limite)
+    params.append(max(0, int(offset)))
+
+    sql = f"""
+        SELECT
+            f.num_op,
+            f.dat_producao,
+            f.status_op,
+            f.cod_material         AS sk_produto,
+            f.des_geral            AS material,
+            p.linha_produto,
+            p.grupo_negocio,
+            f.qtd_produzir,
+            f.tipo_op,
+            f.op_origem,
+            f.item_op_origem,
+            f.dat_carga
+        FROM fato_ordens_producao f
+        {JOIN_PRODUTO_OP}
+        WHERE {' AND '.join(clausulas)}
+        ORDER BY f.dat_producao DESC, f.num_op DESC
+        LIMIT %s OFFSET %s
+    """
+    with obter_cursor() as cursor:
+        cursor.execute(sql, params)
+        return cursor.fetchall()
+
+
+# Whitelist de agrupamentos do resumo de produção (mesma disciplina das outras:
+# só a CHAVE é validada; as expressões são literais fixas).
+_GRUPOS_PRODUCAO: dict[str, str] = {
+    "material": "f.des_geral",
+    "linha": "p.linha_produto",
+    "negocio": "p.grupo_negocio",
+    "status": "f.status_op",
+    "mes": "DATE_FORMAT(f.dat_producao, '%%Y-%%m')",
+}
+
+
+def resumo_producao(
+    filial: str,
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: str = "material",
+    situacao: Optional[str] = None,
+    sk_produto: Optional[int] = None,
+    limite: int = LIMITE_PADRAO,
+) -> list[dict]:
+    """Ordens de produção de uma filial agregadas num período (dat_producao).
+
+    `agrupar_por`: 'material'|'linha'|'negocio'|'status'|'mes'. Devolve por
+    grupo: qtd de OPs, ativas (A/P), encerradas (C/F), `qtd_programada`
+    (Σ qtd_produzir), `materiais_distintos` e a 1ª/última data programada,
+    da maior quantidade para a menor. Com `materiais_distintos` > 1 a
+    quantidade soma unidades diferentes — não é volume físico.
+    """
+    if agrupar_por not in _GRUPOS_PRODUCAO:
+        raise ValueError(
+            f"agrupar_por inválido: {agrupar_por!r}. "
+            f"Opções: {sorted(_GRUPOS_PRODUCAO)}"
+        )
+    col_grupo = _GRUPOS_PRODUCAO[agrupar_por]
+    clausulas, params = _where_ordens_producao(
+        filial, data_inicio, data_fim, situacao, sk_produto
+    )
+    params.append(limite)
+
+    sql = f"""
+        SELECT
+            {col_grupo}                                        AS grupo,
+            COUNT(*)                                           AS qtd_ops,
+            CAST(SUM(f.status_op IN ('A', 'P')) AS SIGNED)     AS ativas,
+            CAST(SUM(f.status_op IN ('C', 'F')) AS SIGNED)     AS encerradas,
+            ROUND(SUM(f.qtd_produzir), 2)                      AS qtd_programada,
+            COUNT(DISTINCT f.cod_material)                     AS materiais_distintos,
+            MIN(f.dat_producao)                                AS primeira_data,
+            MAX(f.dat_producao)                                AS ultima_data
+        FROM fato_ordens_producao f
+        {JOIN_PRODUTO_OP}
+        WHERE {' AND '.join(clausulas)}
+        GROUP BY grupo
+        ORDER BY qtd_programada DESC
         LIMIT %s
     """
     with obter_cursor() as cursor:
