@@ -38,7 +38,16 @@ Campos de margem/comissão/tributos (gold desde 05/11/2026, ETL c1c2eae):
     - fato_faturamento: receita líquida = `vlr_receita_liquida`; `vlr_faturado`
       é só bruto − IPI. `vlr_total_tributos` = ICMS + ICMS-ST + IPI + PIS +
       COFINS. `faixa_comissao` NÃO é exposta: o ERP devolve sempre
-      '0.000 / 0.000'.
+      '0.000 / 0.000'. `percentual_comissao` da nota é SEMPRE o do pedido de
+      origem (regra do ETL desde 06/11/2026); nulo se o pedido não estiver na
+      gold.
+    - Vínculo nota → pedido (desde 06/11/2026): `sk_pedido_origem` +
+      `sk_produto` = o item do pedido (as parcelas de entrega de um mesmo
+      produto têm os mesmos unitários). A nota traz `vlr_total_cpv`,
+      `vlr_total_margem` e `vlr_total_margem_liquida` do pedido de origem
+      PROPORCIONAIS à quantidade da nota, e os unitários `custo_operacional` e
+      `vlr_comissao_unit`. Nulos = pedido fora da fato_pedidos (BAG ≈ 100%
+      coberto; OUTROS/TEXTIL/LINER com lacunas) ou sem custo.
     - Percentuais dos resumos são PONDERADOS (soma ÷ soma) — média simples de
       pct_* por linha distorce. Nulo tem sentido diferente por campo: margem
       nula = custo desconhecido (a linha sai do denominador); `qtd_faturada`
@@ -101,20 +110,25 @@ def listar_pedidos(
     sk_produto: Optional[int] = None,
     segmento: Optional[str] = None,
     status: Optional[str] = None,
+    sk_pedido: Optional[int] = None,
     limite: int = LIMITE_PADRAO,
     offset: int = 0,
 ) -> list[dict]:
     """Consulta base de pedidos (fato_pedidos) com dimensões resolvidas.
 
     Filtros são todos opcionais e combináveis. Período usa data_emissao.
-    `segmento` filtra pelo segmento DO PRODUTO (dim_produtos.segmento). `offset`
-    pagina (use com `limite` para varrer além do teto por chamada). Resolva
-    nomes em sk_* antes com buscar_*_por_nome.
+    `segmento` filtra pelo segmento DO PRODUTO (dim_produtos.segmento);
+    `sk_pedido` traz as linhas de um pedido. `offset` pagina (use com `limite`
+    para varrer além do teto por chamada). Resolva nomes em sk_* antes com
+    buscar_*_por_nome.
     """
     clausulas: list[str] = []
     params: list[Any] = []
 
     _aplicar_periodo("data_emissao", data_inicio, data_fim, clausulas, params)
+    if sk_pedido is not None:
+        clausulas.append("f.sk_pedido = %s")
+        params.append(sk_pedido)
     if sk_cliente is not None:
         clausulas.append("f.sk_cliente = %s")
         params.append(sk_cliente)
@@ -148,6 +162,7 @@ def listar_pedidos(
             f.status_pedido,
             c.nome_cliente,
             v.nome_vendedor,
+            f.sk_produto,
             p.descricao            AS produto,
             f.tipo_frete,
             f.qtd_pedido,
@@ -194,6 +209,8 @@ def listar_cotacoes(
     status: Optional[str] = None,
     situacao: Optional[str] = None,
     temperatura: Optional[str] = None,
+    resultado: Optional[str] = None,
+    motivo: Optional[str] = None,
     limite: int = LIMITE_PADRAO,
     offset: int = 0,
 ) -> list[dict]:
@@ -201,7 +218,11 @@ def listar_cotacoes(
 
     Período usa data_inclusao. Todos os filtros são opcionais e combináveis:
     `status` (status_cotacao), `situacao` (ex.: 'ABERTO'), `temperatura`
-    ('QUENTE'|'MORNO'|'FRIO'|'NULO'). `offset` pagina. Resolva nomes em sk_* antes.
+    ('QUENTE'|'MORNO'|'FRIO'|'NULO'), `resultado` (resultado_cotacao:
+    'GANHO TOTAL'|'GANHO PARCIAL'|'PERDA'|'NÃO INFORMADO'; nulo = não fechada)
+    e `motivo` (motivo_encerramento, só nas perdas). `offset` pagina. Resolva
+    nomes em sk_* antes. Grão: cotação × produto — resultado/motivo se repetem
+    em todos os itens da cotação.
     """
     clausulas: list[str] = []
     params: list[Any] = []
@@ -225,6 +246,12 @@ def listar_cotacoes(
     if temperatura is not None:
         clausulas.append("f.temperatura = %s")
         params.append(temperatura)
+    if resultado is not None:
+        clausulas.append("f.resultado_cotacao = %s")
+        params.append(resultado)
+    if motivo is not None:
+        clausulas.append("f.motivo_encerramento = %s")
+        params.append(motivo)
     if GRUPO_NEGOCIO:
         # fato_cotacoes tem coluna `negocio` própria (classificação comercial);
         # filtramos nela, não em dim_produtos. Ver nota no docstring do módulo.
@@ -242,6 +269,9 @@ def listar_cotacoes(
             f.data_aprovacao,
             f.status_cotacao,
             f.situacao,
+            f.resultado_cotacao,
+            f.motivo_encerramento,
+            f.pendencia_resultado,
             f.temperatura,
             f.negocio,
             f.segmento,
@@ -280,19 +310,24 @@ def listar_faturamento(
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
     segmento: Optional[str] = None,
+    sk_pedido: Optional[int] = None,
     limite: int = LIMITE_PADRAO,
     offset: int = 0,
 ) -> list[dict]:
     """Consulta base de faturamento (fato_faturamento) com dimensões resolvidas.
 
     Período usa data_faturamento. Filtros opcionais e combináveis; `segmento`
-    filtra pelo segmento DO PRODUTO (dim_produtos.segmento); `offset` pagina.
+    filtra pelo segmento DO PRODUTO (dim_produtos.segmento); `sk_pedido` traz
+    as notas de um pedido (sk_pedido_origem, indexado); `offset` pagina.
     Resolva nomes em sk_* antes com buscar_*_por_nome.
     """
     clausulas: list[str] = []
     params: list[Any] = []
 
     _aplicar_periodo("data_faturamento", data_inicio, data_fim, clausulas, params)
+    if sk_pedido is not None:
+        clausulas.append("f.sk_pedido_origem = %s")
+        params.append(sk_pedido)
     if sk_cliente is not None:
         clausulas.append("f.sk_cliente = %s")
         params.append(sk_cliente)
@@ -320,8 +355,10 @@ def listar_faturamento(
             f.numero_nota,
             f.serie_nota,
             f.data_faturamento,
+            f.sk_pedido_origem,
             c.nome_cliente,
             v.nome_vendedor,
+            f.sk_produto,
             p.descricao            AS produto,
             f.quantidade,
             f.vlr_faturado,
@@ -335,6 +372,11 @@ def listar_faturamento(
             f.vlr_cofins,
             f.vlr_frete,
             f.percentual_comissao,
+            f.vlr_total_cpv,
+            f.vlr_total_margem,
+            f.vlr_total_margem_liquida,
+            f.custo_operacional,
+            f.vlr_comissao_unit,
             f.tipo_operacao,
             f.cidade,
             f.uf
@@ -490,6 +532,7 @@ def pedidos_periodo(
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
     segmento: Optional[str] = None,
+    sk_pedido: Optional[int] = None,
     limite: int = LIMITE_PADRAO,
     offset: int = 0,
 ) -> list[dict]:
@@ -497,8 +540,9 @@ def pedidos_periodo(
 
     O período é obrigatório (é o propósito da tool). `apenas_pendentes=True`
     filtra status_pedido = 'PENDENTE' — útil para "o que ainda não foi
-    atendido". Filtros de cliente/vendedor/produto/`segmento` (de produto) são
-    opcionais; `offset` pagina. Herda o escopo GRUPO_NEGOCIO de listar_pedidos.
+    atendido". Filtros de cliente/vendedor/produto/`segmento` (de produto)/
+    `sk_pedido` são opcionais; `offset` pagina. Herda o escopo GRUPO_NEGOCIO
+    de listar_pedidos.
     """
     return listar_pedidos(
         data_inicio=data_inicio,
@@ -508,6 +552,7 @@ def pedidos_periodo(
         sk_produto=sk_produto,
         segmento=segmento,
         status="PENDENTE" if apenas_pendentes else None,
+        sk_pedido=sk_pedido,
         limite=limite,
         offset=offset,
     )
@@ -553,7 +598,13 @@ def resumo_faturamento(
     Devolve, por grupo, qtd de notas, **quantidade (volume)**, total faturado
     (bruto − IPI), total bruto, receita líquida, total de tributos e cada
     parcela (ICMS, ICMS-ST, IPI, PIS, COFINS) e frete, ordenado do maior total
-    faturado para o menor. Filtros opcionais por
+    faturado para o menor. Margem do faturado (valores do pedido de origem
+    proporcionais à quantidade): `total_cpv`, `total_margem`,
+    `total_margem_liquida`, `total_comissao` (Σ quantidade × comissão unit.),
+    `pct_margem`/`pct_margem_liquida` PONDERADOS sobre o faturado das notas
+    COM margem (mesmo critério do pedido, cujo preço ≈ faturado ÷ quantidade)
+    e `faturado_sem_margem` (R$ das notas sem pedido na gold ou sem custo).
+    Filtros opcionais por
     cliente/vendedor/produto e `segmento` (do produto). Respeita GRUPO_NEGOCIO
     via dim_produtos.grupo_negocio (a fato de faturamento não tem coluna
     `negocio` própria — ver nota do módulo).
@@ -612,7 +663,19 @@ def resumo_faturamento(
             ROUND(SUM(f.vlr_ipi), 2)             AS total_ipi,
             ROUND(SUM(f.vlr_pis), 2)             AS total_pis,
             ROUND(SUM(f.vlr_cofins), 2)          AS total_cofins,
-            ROUND(SUM(f.vlr_frete), 2)           AS total_frete
+            ROUND(SUM(f.vlr_frete), 2)           AS total_frete,
+            ROUND(SUM(f.vlr_total_cpv), 2)            AS total_cpv,
+            ROUND(SUM(f.vlr_total_margem), 2)         AS total_margem,
+            ROUND(SUM(f.vlr_total_margem_liquida), 2) AS total_margem_liquida,
+            ROUND(SUM(f.quantidade * f.vlr_comissao_unit), 2) AS total_comissao,
+            ROUND(SUM(f.vlr_total_margem)
+                  / NULLIF(SUM(CASE WHEN f.vlr_total_margem IS NOT NULL
+                                    THEN f.vlr_faturado END), 0), 4) AS pct_margem,
+            ROUND(SUM(f.vlr_total_margem_liquida)
+                  / NULLIF(SUM(CASE WHEN f.vlr_total_margem_liquida IS NOT NULL
+                                    THEN f.vlr_faturado END), 0), 4) AS pct_margem_liquida,
+            ROUND(COALESCE(SUM(CASE WHEN f.vlr_total_margem IS NULL
+                                    THEN f.vlr_faturado END), 0), 2) AS faturado_sem_margem
         FROM fato_faturamento f
         {joins_sql}
         WHERE {' AND '.join(clausulas)}
@@ -634,14 +697,17 @@ def cotacoes_periodo(
     sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
+    resultado: Optional[str] = None,
+    motivo: Optional[str] = None,
     limite: int = LIMITE_PADRAO,
     offset: int = 0,
 ) -> list[dict]:
     """Cotações incluídas num período (data_inclusao) — TODAS, não só as abertas.
 
     Wrapper sobre listar_cotacoes. Use para cotações fechadas/ganhas/perdidas,
-    histórico e recortes por status/situação/temperatura/cliente/vendedor/
-    produto; `offset` pagina. Herda o escopo GRUPO_NEGOCIO (fato_cotacoes.negocio).
+    histórico e recortes por status/situação/temperatura/resultado/motivo de
+    perda/cliente/vendedor/produto; `offset` pagina. Herda o escopo
+    GRUPO_NEGOCIO (fato_cotacoes.negocio).
     """
     return listar_cotacoes(
         data_inicio=data_inicio,
@@ -652,6 +718,8 @@ def cotacoes_periodo(
         status=status,
         situacao=situacao,
         temperatura=temperatura,
+        resultado=resultado,
+        motivo=motivo,
         limite=limite,
         offset=offset,
     )
@@ -664,15 +732,18 @@ def faturamento_detalhe(
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
     segmento: Optional[str] = None,
+    sk_pedido: Optional[int] = None,
     limite: int = LIMITE_PADRAO,
     offset: int = 0,
 ) -> list[dict]:
     """Faturamento NOTA A NOTA num período (data_faturamento).
 
     Wrapper sobre listar_faturamento — devolve as notas individuais (numero_nota,
-    cliente, produto, quantidade, valores), não o agregado do resumo_faturamento.
-    Filtros opcionais por cliente/vendedor/produto/`segmento` (de produto);
-    `offset` pagina. Herda o escopo GRUPO_NEGOCIO (dim_produtos.grupo_negocio).
+    pedido de origem, cliente, produto, quantidade, valores e margem do pedido
+    proporcional), não o agregado do resumo_faturamento. Filtros opcionais por
+    cliente/vendedor/produto/`segmento` (de produto)/`sk_pedido` (notas de um
+    pedido); `offset` pagina. Herda o escopo GRUPO_NEGOCIO
+    (dim_produtos.grupo_negocio).
     """
     return listar_faturamento(
         data_inicio=data_inicio,
@@ -681,6 +752,7 @@ def faturamento_detalhe(
         sk_vendedor=sk_vendedor,
         sk_produto=sk_produto,
         segmento=segmento,
+        sk_pedido=sk_pedido,
         limite=limite,
         offset=offset,
     )
@@ -815,6 +887,8 @@ _GRUPOS_COTACOES: dict[str, tuple[str, str]] = {
     "temperatura": ("f.temperatura", ""),
     "status": ("f.status_cotacao", ""),
     "situacao": ("f.situacao", ""),
+    "resultado": ("f.resultado_cotacao", ""),
+    "motivo": ("f.motivo_encerramento", ""),
     "uf": ("f.uf", ""),
     "mes": ("DATE_FORMAT(f.data_inclusao, '%%Y-%%m')", ""),
 }
@@ -832,10 +906,19 @@ def resumo_cotacoes(
     """Cotações agregadas num período (data_inclusao), somando valor e margem.
 
     `agrupar_por`: 'vendedor'|'cliente'|'produto'|'linha'|'segmento'|'negocio'|
-    'temperatura'|'status'|'situacao'|'uf'|'mes'. Devolve por grupo: qtd de
-    cotações, qtd total, valor total cotado, margem de contribuição total e o
-    ponderado `pct_mc` (margem ÷ valor cotado, fração), do maior valor para o
-    menor. Filtros opcionais por cliente/vendedor/produto.
+    'temperatura'|'status'|'situacao'|'resultado'|'motivo'|'uf'|'mes'. Devolve
+    por grupo: `qtd_cotacoes` (linhas = ITENS cotação × produto),
+    `qtd_cotacoes_distintas` (cotações), qtd total, valor total cotado, margem
+    de contribuição total e o ponderado `pct_mc` (margem ÷ valor cotado,
+    fração), do maior valor para o menor. Filtros opcionais por cliente/
+    vendedor/produto.
+
+    Taxa de conversão = cotações distintas GANHO TOTAL + GANHO PARCIAL ÷
+    GANHO TOTAL + GANHO PARCIAL + PERDA (grupo nulo = não fechada e
+    'NÃO INFORMADO' ficam fora). 'motivo' só existe nas perdas: o grupo nulo
+    junta ganhos, abertas e não informadas. As distintas só somam entre grupos
+    quando o atributo é da cotação; por 'produto'/'linha' (e 'negocio') uma
+    cotação aparece em mais de um grupo.
     Escopo GRUPO_NEGOCIO via fato_cotacoes.negocio (coluna comercial própria).
     """
     if agrupar_por not in _GRUPOS_COTACOES:
@@ -873,6 +956,7 @@ def resumo_cotacoes(
         SELECT
             {col_grupo}                        AS grupo,
             COUNT(*)                           AS qtd_cotacoes,
+            COUNT(DISTINCT f.sk_cotacao)       AS qtd_cotacoes_distintas,
             ROUND(SUM(f.qtd_cotacao), 2)       AS qtd_total,
             ROUND(SUM(f.vlr_total_cotacao), 2) AS total_cotado,
             ROUND(SUM(f.vlr_mc_total), 2)      AS total_mc,

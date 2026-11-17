@@ -211,6 +211,7 @@ def pedidos_periodo(
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
     segmento: Optional[str] = None,
+    sk_pedido: Optional[int] = None,
     limite: int = LIMITE_TOOL,
     offset: int = 0,
 ) -> dict:
@@ -220,8 +221,13 @@ def pedidos_periodo(
     `apenas_pendentes=True` traz só status PENDENTE (ainda não atendidos).
     `sk_cliente`, `sk_vendedor` e `sk_produto` filtram — resolva os nomes antes
     com buscar_cliente/buscar_vendedor/buscar_produto. `segmento` filtra pelo
-    segmento DO PRODUTO. `offset` pagina (some com `limite` para varrer além do
-    teto de uma chamada: offset=0, depois offset=limite, etc.).
+    segmento DO PRODUTO. `sk_pedido` traz as linhas de UM pedido (use um
+    período largo cobrindo a emissão); cruza com as notas de
+    faturamento_detalhe por `sk_pedido` = `sk_pedido_origem` e `sk_produto`.
+    Um produto pode aparecer em várias linhas do mesmo pedido (parcelas de
+    entrega, com os mesmos valores unitários). `offset` pagina (some com
+    `limite` para varrer além do teto de uma chamada: offset=0, depois
+    offset=limite, etc.).
     Margem e comissão por linha: `vlr_total_margem`, `vlr_total_margem_liquida`
     e `vlr_total_cpv` são sobre a quantidade PEDIDA (incluem o já faturado);
     a margem só do saldo a faturar está em `vlr_total_margem_pendente` e
@@ -237,6 +243,7 @@ def pedidos_periodo(
         sk_vendedor=sk_vendedor,
         sk_produto=sk_produto,
         segmento=segmento,
+        sk_pedido=sk_pedido,
         limite=_capar(limite),
         offset=max(0, offset),
     )
@@ -271,6 +278,14 @@ def resumo_faturamento(
     bruto − IPI. `total_tributos` = ICMS + ICMS-ST + IPI + PIS + COFINS (as
     parcelas `total_icms`, `total_icms_st`, `total_ipi`, `total_pis`,
     `total_cofins` fecham com ele).
+    MARGEM DO FATURADO (CPV/margem do pedido de origem, proporcionais à
+    quantidade faturada): `total_cpv`, `total_margem` (contribuição),
+    `total_margem_liquida`, `total_comissao` (R$). `pct_margem` e
+    `pct_margem_liquida` são PONDERADOS e em FRAÇÃO (0.17 = 17%), calculados
+    sobre o faturado das notas COM margem; podem ser negativos.
+    `faturado_sem_margem` é o R$ das notas sem margem (pedido fora da base ou
+    sem custo) — se for relevante frente ao `total_faturado`, diga isso ao
+    citar a margem.
     """
     linhas = erp.resumo_faturamento(
         data_inicio=data_inicio,
@@ -329,6 +344,8 @@ def cotacoes_periodo(
     sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
+    resultado: Optional[str] = None,
+    motivo: Optional[str] = None,
     limite: int = LIMITE_TOOL,
     offset: int = 0,
 ) -> dict:
@@ -338,6 +355,16 @@ def cotacoes_periodo(
     período. Para SÓ as abertas priorizadas por temperatura, prefira
     cotacoes_abertas. `situacao` (ex.: 'ABERTO'), `status` (status_cotacao) e
     `temperatura` ('QUENTE'|'MORNO'|'FRIO'|'NULO') são filtros opcionais.
+    `resultado` filtra o resultado do encerramento: 'GANHO TOTAL', 'GANHO
+    PARCIAL', 'PERDA' ou 'NÃO INFORMADO' (fechada sem motivo); vem nulo quando
+    a cotação não está FECHADO. `motivo` filtra o motivo da perda (só existe
+    nas perdas): PREÇO, ESPECULAÇÃO, COMERCIAL, QUALIDADE, ENTREGA, OUTROS,
+    ANALISE DE CRÉDITO, METODOLOGIA. Cada linha traz `resultado_cotacao`,
+    `motivo_encerramento` e `pendencia_resultado` ('FECHADA SEM RESULTADO' |
+    'ABERTA COM RESULTADO'; nulo = ok). Uma linha é um ITEM (cotação × produto):
+    a mesma cotação (`sk_cotacao`) se repete por produto, com o mesmo resultado.
+    O ERP não registra data/usuário do encerramento, valor ganho no ganho
+    parcial nem o pedido gerado pela cotação.
     `sk_cliente`/`sk_vendedor`/`sk_produto` filtram — resolva os nomes antes.
     `offset` pagina (use com `limite` para varrer além do teto de uma chamada).
     Margem por linha: `vlr_mc_total` (R$), `vlr_unit_mc`/`vlr_unit_mc_liquido`
@@ -353,6 +380,8 @@ def cotacoes_periodo(
         sk_cliente=sk_cliente,
         sk_vendedor=sk_vendedor,
         sk_produto=sk_produto,
+        resultado=resultado,
+        motivo=motivo,
         limite=_capar(limite),
         offset=max(0, offset),
     )
@@ -368,6 +397,7 @@ def faturamento_detalhe(
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
     segmento: Optional[str] = None,
+    sk_pedido: Optional[int] = None,
     limite: int = LIMITE_TOOL,
     offset: int = 0,
 ) -> dict:
@@ -376,13 +406,19 @@ def faturamento_detalhe(
     Use quando o usuário quer ver as notas em si (número, cliente, produto,
     quantidade, valores), não o total. Para somatórios/rankings use
     resumo_faturamento. Filtros opcionais por cliente/vendedor/produto e
-    `segmento` (do produto). `offset` pagina (use com `limite` para varrer além
-    do teto de uma chamada).
+    `segmento` (do produto). `sk_pedido` traz as notas de UM pedido (use um
+    período largo, da emissão do pedido até hoje). `offset` pagina (use com
+    `limite` para varrer além do teto de uma chamada).
+    VÍNCULO: `sk_pedido_origem` é o pedido que originou a nota; com
+    `sk_produto` identifica o item do pedido (cruza com pedidos_periodo).
     Por nota: receita líquida é `vlr_receita_liquida` (NÃO `vlr_faturado`, que é
     só bruto − IPI); `vlr_total_tributos` = ICMS + ICMS-ST (`vlr_icms_subst`) +
     IPI + PIS + COFINS; `vlr_frete`. `percentual_comissao` vem em FRAÇÃO
-    (0.03 = 3%): é a comissão da nota ou, se ela não tiver, a do pedido de
-    origem; nulo quando nenhuma das duas existe.
+    (0.03 = 3%) e é SEMPRE a do pedido de origem.
+    Margem da nota (do pedido de origem, proporcional à quantidade da nota):
+    `vlr_total_cpv`, `vlr_total_margem` (contribuição),
+    `vlr_total_margem_liquida`; unitários do pedido `custo_operacional` e
+    `vlr_comissao_unit` (R$/unid.). Nulos = pedido fora da base ou sem custo.
     """
     linhas = erp.faturamento_detalhe(
         data_inicio=data_inicio,
@@ -391,6 +427,7 @@ def faturamento_detalhe(
         sk_vendedor=sk_vendedor,
         sk_produto=sk_produto,
         segmento=segmento,
+        sk_pedido=sk_pedido,
         limite=_capar(limite),
         offset=max(0, offset),
     )
@@ -449,7 +486,8 @@ def resumo_cotacoes(
     data_fim: date,
     agrupar_por: Literal[
         "vendedor", "cliente", "produto", "linha", "segmento",
-        "negocio", "temperatura", "status", "situacao", "uf", "mes",
+        "negocio", "temperatura", "status", "situacao", "resultado",
+        "motivo", "uf", "mes",
     ] = "vendedor",
     sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
@@ -458,12 +496,27 @@ def resumo_cotacoes(
 ) -> dict:
     """Cotações agregadas num período (datas ISO), somando valor e margem.
 
-    Use para "quanto cotamos", rankings e totais de cotações. `agrupar_por`:
-    vendedor, cliente, produto, linha, segmento, negocio, temperatura, status,
-    situacao, uf ou mes. Devolve por grupo: qtd de cotações, qtd total, valor
-    total cotado, margem de contribuição total e `pct_mc` (margem ÷ valor
-    cotado, PONDERADO, em FRAÇÃO: 0.17 = 17%; pode ser negativo). Filtros
-    opcionais por cliente/vendedor/produto.
+    Use para "quanto cotamos", rankings, totais, taxa de conversão e motivos
+    de perda. `agrupar_por`: vendedor, cliente, produto, linha, segmento,
+    negocio, temperatura, status, situacao, resultado, motivo, uf ou mes.
+    Devolve por grupo: `qtd_cotacoes` (conta ITENS cotação × produto — uma
+    cotação com 10 produtos conta 10), `qtd_cotacoes_distintas` (conta
+    COTAÇÕES — use esta para contar cotações e para conversão), qtd total,
+    valor total cotado, margem de contribuição total e `pct_mc` (margem ÷
+    valor cotado, PONDERADO, em FRAÇÃO: 0.17 = 17%; pode ser negativo).
+    Filtros opcionais por cliente/vendedor/produto.
+
+    `resultado`: GANHO TOTAL, GANHO PARCIAL, PERDA, NÃO INFORMADO (fechada sem
+    motivo) e nulo (não fechada). TAXA DE CONVERSÃO = distintas de GANHO TOTAL
+    + GANHO PARCIAL ÷ distintas de GANHO TOTAL + GANHO PARCIAL + PERDA; nulo e
+    NÃO INFORMADO ficam fora. Para conversão de um vendedor/cliente, agrupe
+    por resultado filtrando o sk. `motivo` = motivo da PERDA (PREÇO,
+    ESPECULAÇÃO, COMERCIAL, QUALIDADE, ENTREGA, OUTROS, ANALISE DE CRÉDITO,
+    METODOLOGIA); o grupo nulo junta ganhos, abertas e não informadas — não é
+    um motivo. As distintas só somam entre grupos quando o agrupamento é
+    atributo da cotação; por produto/linha uma cotação aparece em vários grupos.
+    O ERP não registra data/usuário do encerramento, valor ganho no ganho
+    parcial nem o pedido gerado pela cotação.
     """
     linhas = erp.resumo_cotacoes(
         data_inicio=data_inicio,

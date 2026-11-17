@@ -193,6 +193,8 @@ def main() -> None:
     print(f"   pág1={a1}  pág2={a2}  sobreposição={set(a1) & set(a2)}")
 
     _secao_margem()
+    _secao_vinculo()
+    _secao_resultado()
 
     print("\nSmoke test concluído com sucesso.")
 
@@ -302,6 +304,154 @@ def _secao_margem() -> None:
         "rever o COALESCE(qtd_faturada, 0) do pct_atendimento"
     )
     print("   qtd_faturada nula = nada faturado (premissa do pct_atendimento) ok")
+
+
+def _secao_vinculo() -> None:
+    """30. Vínculo nota → pedido e margem do faturado (pedido de 06/11/2026)."""
+    print("\n30. Vínculo nota → pedido e margem do faturado:")
+    desde_sempre = date(2000, 1, 1)
+
+    novos = {
+        "sk_pedido_origem", "sk_produto", "vlr_total_cpv", "vlr_total_margem",
+        "vlr_total_margem_liquida", "custo_operacional", "vlr_comissao_unit",
+    }
+    notas = listar_faturamento(data_inicio=ANO_INI, data_fim=ANO_FIM, limite=50)
+    assert notas, "listar_faturamento não devolveu notas em 2026"
+    falta = _faltando(notas[0], novos)
+    assert not falta, f"listar_faturamento sem as colunas {sorted(falta)}"
+    assert "sk_produto" in listar_pedidos(data_inicio=ANO_INI, data_fim=ANO_FIM, limite=1)[0]
+    print(f"   listar_faturamento ok ({len(novos)} campos novos); listar_pedidos traz sk_produto")
+
+    # Filtro sk_pedido: as notas e as linhas de UM pedido, nos dois lados.
+    com_margem = [n for n in notas if n["vlr_total_margem"] is not None]
+    assert com_margem, "nenhuma nota de 2026 com margem do pedido de origem"
+    ped = int(com_margem[0]["sk_pedido_origem"])
+    do_pedido = faturamento_detalhe(data_inicio=desde_sempre, data_fim=ANO_FIM, sk_pedido=ped)
+    linhas_ped = pedidos_periodo(data_inicio=desde_sempre, data_fim=ANO_FIM, sk_pedido=ped)
+    assert do_pedido and all(int(n["sk_pedido_origem"]) == ped for n in do_pedido)
+    assert linhas_ped and all(int(p["sk_pedido"]) == ped for p in linhas_ped)
+    mc_notas = sum(float(n["vlr_total_margem"] or 0) for n in do_pedido)
+    print(f"   pedido {ped}: {len(do_pedido)} nota(s), {len(linhas_ped)} linha(s) de pedido, "
+          f"margem das notas={mc_notas:.2f}")
+
+    rf = resumo_faturamento(data_inicio=ANO_INI, data_fim=ANO_FIM, agrupar_por="vendedor", limite=5)
+    chaves = {"total_cpv", "total_margem", "total_margem_liquida", "total_comissao",
+              "pct_margem", "pct_margem_liquida", "faturado_sem_margem"}
+    falta = _faltando(rf[0], chaves)
+    assert not falta, f"resumo_faturamento sem as colunas {sorted(falta)}"
+    for r in rf:
+        for p in ("pct_margem", "pct_margem_liquida"):
+            assert _ponderado_ok(r[p]), f"resumo_faturamento.{p} fora da faixa: {r[p]} ({r['grupo']})"
+    for r in rf[:3]:
+        print(f"   {str(r['grupo'])[:24]:<24} faturado={r['total_faturado']} "
+              f"margem={r['total_margem']} pct_mc={r['pct_margem']} "
+              f"pct_ml={r['pct_margem_liquida']} sem_margem={r['faturado_sem_margem']}")
+
+    with obter_cursor() as cur:
+        # Premissa do "item = pedido + produto": as parcelas de entrega de um
+        # mesmo produto no pedido têm os mesmos unitários.
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM (SELECT sk_pedido, sk_produto FROM fato_pedidos "
+            "GROUP BY sk_pedido, sk_produto HAVING COUNT(DISTINCT vlr_unit_mc) > 1 "
+            "OR COUNT(DISTINCT custo_produto_cpv) > 1 "
+            "OR COUNT(DISTINCT custo_operacional) > 1) x"
+        )
+        n_diverge = cur.fetchone()["n"]
+        # Fechamento: nos itens totalmente faturados, a margem somada pelas
+        # notas tem de bater com a do pedido.
+        cur.execute(
+            """
+            SELECT SUM(n.mc) AS mc_notas, SUM(p.mc) AS mc_pedidos, COUNT(*) AS itens
+            FROM (SELECT sk_pedido_origem AS ped, sk_produto AS prod,
+                         SUM(vlr_total_margem) AS mc
+                  FROM fato_faturamento GROUP BY 1, 2) n
+            JOIN (SELECT sk_pedido AS ped, sk_produto AS prod,
+                         SUM(vlr_total_margem) AS mc, SUM(qtd_pedido) AS qp,
+                         SUM(COALESCE(qtd_faturada, 0)) AS qf
+                  FROM fato_pedidos WHERE data_emissao >= %s GROUP BY 1, 2) p
+              USING (ped, prod)
+            WHERE ABS(p.qf - p.qp) <= 0.001 * p.qp
+            """,
+            [ANO_INI],
+        )
+        fecha = cur.fetchone()
+    assert n_diverge == 0, (
+        f"{n_diverge} pares pedido+produto com unitários divergentes: "
+        "pedido + produto deixou de identificar o item"
+    )
+    print("   parcelas do mesmo item com unitários iguais (premissa do vínculo) ok")
+    mc_n, mc_p = float(fecha["mc_notas"] or 0), float(fecha["mc_pedidos"] or 0)
+    assert mc_p and abs(mc_n / mc_p - 1) < 0.02, (
+        f"margem das notas ({mc_n:.0f}) não fecha com a dos pedidos ({mc_p:.0f})"
+    )
+    print(f"   fechamento: {fecha['itens']} itens 100% faturados, notas={mc_n:.0f} "
+          f"pedidos={mc_p:.0f} ({100 * (mc_n / mc_p - 1):+.2f}%)")
+
+
+def _secao_resultado() -> None:
+    """31. Resultado e motivo de encerramento das cotações (pedido de 11/11/2026)."""
+    print("\n31. Resultado e motivo de encerramento das cotações:")
+    resultados = {"GANHO TOTAL", "GANHO PARCIAL", "PERDA", "NÃO INFORMADO", None}
+    ganhos = {"GANHO TOTAL", "GANHO PARCIAL"}
+
+    novos = {"resultado_cotacao", "motivo_encerramento", "pendencia_resultado"}
+    linhas = listar_cotacoes(data_inicio=ANO_INI, data_fim=ANO_FIM, limite=3)
+    assert linhas, "listar_cotacoes não devolveu linhas em 2026"
+    falta = _faltando(linhas[0], novos)
+    assert not falta, f"listar_cotacoes sem as colunas {sorted(falta)}"
+    print(f"   listar_cotacoes ok ({len(novos)} campos novos)")
+
+    # Filtros combinados: só perdas por preço.
+    perdas = cotacoes_periodo(ANO_INI, ANO_FIM, resultado="PERDA", motivo="PREÇO", limite=20)
+    assert perdas, "nenhuma perda por PREÇO em 2026"
+    assert all(c["resultado_cotacao"] == "PERDA" and c["motivo_encerramento"] == "PREÇO"
+               for c in perdas), "filtro resultado/motivo devolveu linha fora do recorte"
+    print(f"   cotacoes_periodo(resultado=PERDA, motivo=PREÇO) ok ({len(perdas)} linhas)")
+
+    por_res = resumo_cotacoes(ANO_INI, ANO_FIM, agrupar_por="resultado", limite=20)
+    por_mot = resumo_cotacoes(ANO_INI, ANO_FIM, agrupar_por="motivo", limite=20)
+    grupos = {r["grupo"] for r in por_res}
+    assert grupos <= resultados, f"resultado com valor inesperado: {grupos - resultados}"
+    for r in por_res + por_mot:
+        assert 0 < r["qtd_cotacoes_distintas"] <= r["qtd_cotacoes"], (
+            f"distintas fora de (0, itens]: {r['grupo']} {r}"
+        )
+    dist = {r["grupo"]: int(r["qtd_cotacoes_distintas"]) for r in por_res}
+    for g in sorted(dist, key=str):
+        print(f"   {str(g):<14} cotações={dist[g]}")
+
+    # Conferência do roteiro: os motivos (não nulos) somam as perdas, e o
+    # grupo nulo do motivo = ganhos + abertas + não informadas.
+    mot_nao_nulo = sum(int(r["qtd_cotacoes_distintas"]) for r in por_mot if r["grupo"] is not None)
+    mot_nulo = sum(int(r["qtd_cotacoes_distintas"]) for r in por_mot if r["grupo"] is None)
+    assert mot_nao_nulo == dist.get("PERDA", 0), (
+        f"soma dos motivos ({mot_nao_nulo}) != perdas ({dist.get('PERDA', 0)})"
+    )
+    assert mot_nulo == sum(v for g, v in dist.items() if g != "PERDA"), (
+        f"motivo nulo ({mot_nulo}) != ganhos + abertas + não informadas"
+    )
+    print(f"   motivos somam as perdas ({mot_nao_nulo}); motivo nulo = demais ({mot_nulo}) ok")
+
+    g = sum(v for k, v in dist.items() if k in ganhos)
+    t = g + dist.get("PERDA", 0)
+    print(f"   conversão 2026 (escopo do agente): {g}/{t} = {g / t:.1%}" if t else
+          "   conversão 2026: sem cotações com resultado")
+
+    # Premissa de contar cotações distintas por resultado/motivo: os dois são
+    # da cotação, iguais em todos os itens (grão cotação × produto).
+    with obter_cursor() as cur:
+        cur.execute(
+            "SELECT COUNT(*) AS n FROM (SELECT sk_cotacao FROM fato_cotacoes "
+            "GROUP BY sk_cotacao "
+            "HAVING COUNT(DISTINCT COALESCE(resultado_cotacao, '~')) > 1 "
+            "OR COUNT(DISTINCT COALESCE(motivo_encerramento, '~')) > 1) x"
+        )
+        n_diverge = cur.fetchone()["n"]
+    assert n_diverge == 0, (
+        f"{n_diverge} cotações com resultado/motivo diferente entre itens: "
+        "contagem por cotação distinta deixa de valer"
+    )
+    print("   resultado/motivo iguais em todos os itens da cotação (premissa) ok")
 
 
 if __name__ == "__main__":

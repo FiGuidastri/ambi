@@ -128,12 +128,49 @@ resumo de pedidos, cotações e faturamento. Pegadinhas:
   então conta como **0** — excluí-la inflava o atendimento (Everton out/2026:
   70% em vez de 1,4%). Margem pode ser **negativa** (`pct_mc` até −1,24) e
   `pct_atendimento` pode passar de 1.
-- `percentual_comissao` da nota: comissão da nota ou, na falta, a do pedido de
-  origem; nulo sem nenhuma das duas. `total_comissao` (pedidos) =
-  `SUM(qtd_pedido * vlr_comissao_unit)`, só linhas com comissão.
+- `percentual_comissao` da nota: **sempre a do pedido de origem** (regra do ETL
+  desde 06/11/2026; a da nota é ignorada); nulo se o pedido não estiver na gold.
+  `total_comissao` (pedidos) = `SUM(qtd_pedido * vlr_comissao_unit)`, só linhas
+  com comissão.
+- **Vínculo nota → pedido e margem do faturado** (pedido do Rubens de 05/11,
+  ETL desde 06/11/2026; `Solicitacao_TI_Vinculo_Faturamento_Pedido.pdf`):
+  `fato_faturamento.sk_pedido_origem` + `sk_produto` = o item do pedido. A gold
+  não traz número de item, mas as parcelas de entrega de um mesmo produto têm
+  os mesmos unitários (0 divergências; o smoke test guarda isso). A nota traz
+  `vlr_total_cpv`/`vlr_total_margem`/`vlr_total_margem_liquida` do pedido
+  **proporcionais à quantidade da nota** (Σ total ÷ Σ qtd_pedido do par ×
+  quantidade) e os unitários `custo_operacional`/`vlr_comissao_unit`. Nos itens
+  100% faturados, a margem pelas notas fecha com a dos pedidos (±0,3%).
+  Cobertura: BAG ≈ 100% do valor; OUTROS/TEXTIL/LINER têm notas cujo pedido
+  não entra na `fato_pedidos` (margem nula) — por isso o `resumo_faturamento`
+  devolve `faturado_sem_margem`, e os `pct_margem*` são sobre o faturado das
+  notas com margem (o `vlr_unitario` do pedido ≈ `vlr_faturado` ÷ quantidade).
+  Filtro `sk_pedido` em `faturamento_detalhe`/`pedidos_periodo`. Sem
+  `custo_operacional` no pedido (58% das linhas de 2026), MC líquida = MC.
 - **Não expostos, de propósito:** `faixa_comissao` (o ERP grava sempre
   '0.000 / 0.000') e a comissão estimada do faturamento (base de cálculo a
   confirmar com o Rubens).
+
+### Resultado e motivo de encerramento das cotações (gold desde 11/11/2026)
+
+Pedido do Rubens de 11/11/2026. `fato_cotacoes.resultado_cotacao` (GANHO
+TOTAL/GANHO PARCIAL/PERDA/NÃO INFORMADO; nulo = não FECHADO),
+`motivo_encerramento` (só nas perdas) e `pendencia_resultado`. Expostos em
+`cotacoes_periodo` (colunas + filtros `resultado`/`motivo`) e em
+`resumo_cotacoes` (`agrupar_por` resultado|motivo + `qtd_cotacoes_distintas`).
+- **Grão cotação × produto:** `qtd_cotacoes` conta itens; para contar cotações
+  e para conversão use `qtd_cotacoes_distintas`. Resultado/motivo são iguais
+  em todos os itens (0 divergências; o smoke test guarda isso). Só
+  produto/linha (e `negocio`, em 63 cotações) variam dentro da cotação — nesses
+  agrupamentos as distintas não somam entre grupos.
+- **Conversão** = ganhos ÷ (ganhos + PERDA), em cotações distintas; nulo e NÃO
+  INFORMADO ficam fora. Base inteira em 12/11: 1.313/4.824 (27,2%); escopo BAG
+  2026: 329/1.108 (29,7%).
+- O grupo nulo de `motivo` = ganhos + abertas + não informadas, não um motivo.
+- A collation é `utf8mb3_general_ci`: o filtro ignora acento e caixa
+  ('NAO INFORMADO' casa com 'NÃO INFORMADO').
+- O ERP **não tem** data/usuário do encerramento, valor ganho no ganho parcial
+  nem o pedido gerado pela cotação.
 
 ### CRM de ações comerciais (3 views do mesmo schema gold)
 
