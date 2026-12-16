@@ -25,6 +25,42 @@ from .repositorio import (
     resumo_pedidos,
     resumo_producao,
 )
+from .compras import (
+    compras_entradas,
+    compras_prazo_pagamento,
+    compras_resumo,
+    compras_resumo_niveis,
+    ordens_compra,
+    totais_entradas,
+    totais_ordens_compra,
+)
+from .despesas import (
+    AVISO_PESSOAL,
+    AVISO_SEM_PESSOAL,
+    PACOTE_PESSOAL,
+    despesas_lancamentos,
+    despesas_resumo,
+    despesas_resumo_niveis,
+    totais_lancamentos,
+)
+from .producao import producao_familia, producao_ordens, producao_resumo
+from .crm import (
+    SEM_DEFINICAO,
+    TIPOS_COBRANCA,
+    crm_funil_cards,
+    crm_funil_movimentos,
+    crm_funil_resumo,
+    crm_painel,
+    crm_planos_acao,
+)
+from .pessoal import AVISO_QUADRO, MIN_FUNCIONARIOS_MASSA, quadro_pessoal
+from .fitec import (
+    fitec_fichas,
+    fitec_formulacao,
+    fitec_revisoes,
+    totais_fichas,
+    totais_formulacao,
+)
 
 __all__ = [
     "obter_cursor",
@@ -52,8 +88,45 @@ __all__ = [
     # CRM de ações comerciais (vw_crm_acoes / _sdr / _vendedor)
     "crm_acoes",
     "crm_resumo_acoes",
+    # CRM do BAG lido nas tabelas do app: funil, painel de cobranças, planos
+    "crm_funil_resumo",
+    "crm_funil_cards",
+    "crm_funil_movimentos",
+    "crm_painel",
+    "crm_planos_acao",
+    "TIPOS_COBRANCA",
+    "SEM_DEFINICAO",
     # escopo por filial (PROPACK) e ordens de produção
     "FILIAL_PROPACK",
     "ordens_producao",
     "resumo_producao",
+    # compras (entradas, OCs pendentes, prazo) e despesas da indústria
+    "compras_entradas",
+    "compras_resumo",
+    "compras_prazo_pagamento",
+    "ordens_compra",
+    "totais_ordens_compra",
+    "compras_resumo_niveis",
+    "totais_entradas",
+    "despesas_resumo",
+    "despesas_resumo_niveis",
+    "despesas_lancamentos",
+    "totais_lancamentos",
+    "AVISO_PESSOAL",
+    "AVISO_SEM_PESSOAL",
+    "PACOTE_PESSOAL",
+    # fichas técnicas dos bags (planilhas FITEC)
+    "fitec_fichas",
+    "fitec_formulacao",
+    "fitec_revisoes",
+    "totais_fichas",
+    "totais_formulacao",
+    # OPs das fábricas de bag (origem + derivadas; a PROPACK fica nas propack_*)
+    "producao_ordens",
+    "producao_resumo",
+    "producao_familia",
+    # quadro de pessoal agregado (headcount + massa salarial; o custo da folha está nas despesas)
+    "quadro_pessoal",
+    "AVISO_QUADRO",
+    "MIN_FUNCIONARIOS_MASSA",
 ]

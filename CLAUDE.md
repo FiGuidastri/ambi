@@ -58,11 +58,14 @@ VPS Hostgator (grupoamb.app.br)
 - [x] Conexão MySQL validada de ponta a ponta (TCP + login + leitura)
 - [x] Schema da camada gold mapeado (22 tabelas, modelo dimensional)
 - [x] Camada erp/ (repositório base) — consultas parametrizadas validadas, smoke test passando
-- [x] MCP server (30 tools: 15 ERP + 6 PROPACK + 8 NDC + 1 busca semântica, porta 8011, serviço NSSM `ambi-mcp-server`, bearer obrigatório)
+- [x] MCP server (48 tools: 15 ERP + 5 CRM do BAG + 6 PROPACK + 4 compras + 2 despesas + 1 quadro de pessoal + 3 FITEC + 3 OPs das fábricas de bag + 8 NDC + 1 busca semântica, porta 8011, serviço NSSM `ambi-mcp-server`, bearer obrigatório)
 - [x] Acesso externo: túnel reverso SSH p/ VPS + `mcp.grupoamb.app.br` (serviço `ambi-tunel`; ver docs/acesso-externo.md)
 - [x] IP fixo da VM — não é mais necessário (túnel é outbound)
 - [x] Conector Claude Cowork vinculado e sincronizado (as 30 tools aparecem, com as 6 `propack_*` —
-  conferido em 17/11/2026).
+  conferido em 17/11/2026). As 6 de compras/despesas e o param `clientes` (04/12/2026)
+  estão no serviço (conferido em 04/12); as 3 `fitec_*`, as 3 `producao_*` (04/12/2026) e a
+  `quadro_pessoal` (11/12/2026) só aparecem após restart + re-sincronização; idem as 5
+  do CRM do BAG (`crm_funil*`, `crm_painel`, `crm_planos_acao`) e o `motivo` nas de ações (16/12/2026).
   Tool nova/renomeada só aparece após restart do `ambi-mcp-server` **e** re-sincronizar o conector
 - [x] Pipeline de ingestão (Fase 2.1) — porta 8010, `/ingest` `/health` `/stats`,
   chunking, dedup SHA-256, embeddings bge-m3 → ChromaDB; **serviço NSSM `ambi-pipeline` Running** (auto-start)
@@ -92,6 +95,11 @@ Tabelas relevantes (entidade do projeto -> tabela real):
 | Pedidos    | fato_pedidos        | 12.236 | data_emissao                 |
 | Faturamento| fato_faturamento    | 14.485 | data_faturamento             |
 | Amostras   | fato_fat_amostras / fato_pedidos_amostras | 1.440 / 1.572 | data_amostra / data_emissao |
+| Faturamento interno | fato_faturamento_interno | 20.018 | data_faturamento |
+| Compras (NF de entrada) | fato_compras_entrada | 67.362 | dat_entrada (com hora!) |
+| OCs pendentes | fato_ordens_compra (foto atual) | 495 | dat_previsao_chegada |
+| Prazo de pagamento | fato_compras_prazo_pagamento | 7.501 | dat_entrada |
+| Despesas (custo fixo) | fato_despesas_industria | 144.921 | dat_referencia (mês) |
 
 Dimensões: dim_clientes (2023), dim_vendedores (55), dim_produtos (1675),
 dim_filial (11), dim_calendario.
@@ -104,9 +112,12 @@ dim_filial (11), dim_calendario.
 INDUSTRIA/SEMENTES/FERTILIZANTES/AÇUCAR/CAFÉ) é diferente de
 `dim_clientes.segmento` (segmento do cliente) — os relatórios usam o do produto.
 
-As tabelas transacionais do CRM (crm_kanban, crm_acoes, crm_recomendacoes,
-agenda_comercial, usuarios) continuam FORA do escopo — o agente lê o CRM só
-pelas três views gold documentadas abaixo.
+Tabelas transacionais do CRM: até 15/12/2026 o agente lia o CRM só pelas três
+views gold abaixo. Desde 16/12/2026 (pedido após atualizações no CRM do BAG)
+lê também, nas tabelas do app, o funil, o painel de cobranças, os planos de
+ação e o `motivo` das ações — ver "CRM do BAG nas tabelas do app". Continuam
+fora: agenda_comercial, crm_recomendacoes, contatos, conversões, potencial,
+regras e `usuarios` (só o nome do SDR, por JOIN; a tabela tem `password_hash`).
 
 ### Margem, comissão e tributos (gold desde 05/11/2026, ETL `c1c2eae`)
 
@@ -183,16 +194,23 @@ diferença simétrica = 0 linhas):
 
 | View                    | Linhas | Equivale a                                        |
 |-------------------------|--------|---------------------------------------------------|
-| `vw_crm_acoes`          | 598    | base (todas)                                      |
-| `vw_crm_acoes_sdr`      | 154    | `vw_crm_acoes WHERE lancado_por_sdr = 1`          |
-| `vw_crm_acoes_vendedor` | 490    | `vw_crm_acoes WHERE vinculo_vendedor IS NOT NULL` |
+| `vw_crm_acoes`          | 1.324  | base (todas)                                      |
+| `vw_crm_acoes_sdr`      | 84     | `vw_crm_acoes WHERE lancado_por_sdr = 1`          |
+| `vw_crm_acoes_vendedor` | 1.086  | `vw_crm_acoes WHERE vinculo_vendedor IS NOT NULL` |
+
+(Contagens de 16/12/2026; em ago/2026 eram 598, 154 e 490.)
 
 Tools: `crm_resumo_acoes` (agregado) e `crm_acoes` (ação a ação), ambas com o
 param `escopo`: todas|sdr|vendedor. Código em `erp/repositorio.py`.
 
 **Pegadinhas (confirmadas contra os dados):**
-- **`sdr` e `vendedor` se SOBREPÕEM**: 598 = 154 + 490 − 53 (nas duas) + 7 (em
-  nenhuma). Nunca somar os dois escopos; para totais use `escopo='todas'`.
+- **`sdr` e `vendedor` se SOBREPÕEM** (em ago/2026: 598 = 154 + 490 − 53 nas
+  duas + 7 em nenhuma). Nunca somar os dois escopos; para totais use
+  `escopo='todas'`.
+- **O recorte `sdr` segue o PERFIL ATUAL do autor** (`autor_perfil = 'sdr'`),
+  não o papel na data da ação. Em dez/2026 a Camila passou a perfil
+  'vendedor' (SDR em `usuarios.funcoes_extras`) e as 420 ações dela saíram
+  do `sdr` (154 → 84; hoje só a Beatriz). Corrigir é na view, do lado do CRM.
 - **Há ações com `data_acao` no FUTURO** (agenda de compromissos: PENDENTE com
   data à frente). Consulta sem período inclui o futuro — por isso o resumo
   devolve `agendadas` separado. `atrasada=1` só ocorre em PENDENTE.
@@ -208,8 +226,170 @@ param `escopo`: todas|sdr|vendedor. Código em `erp/repositorio.py`.
   fonte de CRM que cruza com o ERP (o CRM do NDC não cruza).
 - **`GRUPO_NEGOCIO` não se aplica** (as views não têm `negocio` nem produto);
   `ano`/`mes` são consistentes com `data_acao` em 100% das linhas.
-- `plano_id` é sempre nulo e `origem_registro` sempre 'MANUAL' na base atual —
-  por isso não viraram filtro.
+- `origem_registro` é sempre 'MANUAL' — não virou filtro. `plano_id` passou a
+  ser preenchido com os planos de ação (4 ações em 16/12/2026) e sai em
+  `crm_acoes`.
+- **`motivo` não está nas views** (são de 24/08; o campo existe desde
+  03/11/2026): vem por `LEFT JOIN crm_acoes c ON c.id = a.acao_id` (casa em
+  100%; smoke test seção 40). Filtro `motivo` + `agrupar_por='motivo'`.
+- Há ação com ano digitado errado (`data_acao` em 0026-10-21): aparece como
+  `primeira_acao` no grupo de motivo nulo.
+
+### CRM do BAG nas tabelas do app (desde 16/12/2026)
+
+Código em `erp/crm.py`, 5 tools (`crm_funil`, `crm_funil_cards`,
+`crm_funil_movimentos`, `crm_painel`, `crm_planos_acao`), smoke test seção 40.
+Não há view gold: são tabelas do app de CRM, que ele altera sem aviso — por
+isso colunas sempre explícitas (a `usuarios` tem `password_hash`) e o smoke
+test guarda as premissas abaixo. A fonte do app não está nesta VM.
+- **Funil = dois quadros com tabelas diferentes:** `crm_kanban` (vendedor: um
+  card por cliente × vendedor, `cod_vendedor` == `sk_vendedor` em 100%; 3
+  clientes com 2 cards) e `crm_kanban_sdr` (pré-vendas, dono =
+  `sdr_user_id` → `usuarios.nome_completo`; ~84% prospects, sem vendedor nem
+  status do cliente). Em 16/12: 1.236 e 98 cards; 786 em Prospecção, quase
+  todos parados desde a carga de maio.
+- **O id da etapa não é o rótulo** (`crm_kanban_etapas`, por quadro): no SDR
+  'descartado' = "Amostras", 'entregue' = "Cotação Solicitada", 'em_dialogo'
+  = "Prioridades"; no vendedor 'recuperado' = "Negócio Fechado". As tools
+  devolvem o rótulo (e o id), ordenam pela `posicao` (`ordem_fixa` em
+  `erp/agrupamento.py`) e o filtro aceita os dois.
+- **"Na etapa desde"** = último registro de `crm_kanban_movimentos`, que bate
+  com a etapa atual em 100% dos cards (o smoke test falha se deixar de bater).
+  O histórico começa em 06/08/2026: card sem movimento conta da criação (é um
+  teto). Destino nulo = o card saiu do quadro; ~44 movimentos são de cards
+  apagados.
+- **Fora de propósito:** `dias_desde_ultimo` do card (não bate com os dias
+  desde o último pedido da `agenda_comercial`: 27 × 6, 31 × 15) e
+  `score_prioridade` (escalas de 0,03 a 234).
+- **Painel de cobranças = FOTO diária** gerada pelo app (só 15/12/2026 até
+  agora). `crm_painel_cobrancas.chave` aponta para a origem, e casa em 100%:
+  `acao:`<acao_id>, `ativo:`/`semdono:`<sk_cliente>, `cot:`<sk_cotacao>,
+  `prosp:`<id em `crm_clientes_sdr`>. `valor` = total da cotação nas `cot_*`,
+  um valor do cliente calculado pelo app nas demais (≈ faturamento 24 meses,
+  não exato), 0 nos prospects. Pessoa 'Gestor' = clientes sem dono; o nome
+  vem em caixas diferentes (sai em maiúsculas).
+- **Placar:** conferidos contra as cobranças do dia (smoke test):
+  `cob_abertas` = itens; `cot_aband_*`, `cot_sem_fu_*`, `sem_dono_*` = n e R$
+  do tipo; `rs_risco` = cotações abandonadas + sem follow-up + ativos sem
+  atividade. **Sem definição confirmada:** `cob_ativos` (66), `cob_geral`
+  (59,5), `crm_ativos` (16,3), `trabalhadas` (18) — saem marcados "não
+  interpretar" até a equipe do CRM dizer o que são. `crm_painel_decisoes`/
+  `_destino` e `crm_regras_negocio` estão vazias (não expostas).
+- **Planos de ação** (desde 28/10/2026, 8 planos, 7 EXCLUIDO): itens ligam à
+  ação gerada por `acao_id` (o andamento vem de `crm_acoes`); EXCLUIDO fica
+  fora por padrão. Item com `acao_id` e sem ação = ação apagada no CRM.
+
+### Faturamento interno, compras e despesas (gold desde 04/12/2026, ETL `de7050f`)
+
+Escopo decidido em 04/12/2026: entram faturamento interno, compras e despesas;
+`fato_quadro_pessoal` ficou fora até 11/12/2026, quando entrou **com a massa
+salarial** a pedido da diretoria (ver o bullet do quadro de pessoal). Código: `erp/repositorio.py` (interno), `erp/compras.py`,
+`erp/despesas.py`; smoke test seções 33–35. As três famílias são do grupo
+todo: o `GRUPO_NEGOCIO` não se aplica e `filial` é filtro vindo do modelo
+(`_validar_filial`), não o escopo de `_aplicar_escopo`.
+- **Faturamento interno** = vendas aos clientes do grupo (6, 377, 1280, 7,
+  2886), que a `fato_faturamento` exclui. Mesmas colunas, na mesma ordem, e
+  clientes disjuntos (o smoke test guarda as duas premissas: o `UNION ALL`
+  com `*` depende delas). Exposto pelo param `clientes`
+  (terceiros|grupo|todos, padrão terceiros = SQL de antes) nas 4 tools de
+  faturamento, + `agrupar_por='tipo_cliente'`. **Margem do interno só com
+  CPV**, em qualquer escopo: 5.887 das 5.909 notas internas com margem não
+  têm CPV (o ERP grava margem = preço, ~80%). É ~86% do faturado da PROPACK
+  em 2026. Paridade Qlik = terceiros + interno **só da 63_1**.
+- **Compras:** `vlr_total_entrada` = mercadoria com ICMS/PIS/COFINS embutidos
+  (IPI à parte); `vlr_total_liq` ≈ entrada − ICMS − PIS − COFINS (custo sem
+  impostos recuperáveis). `grupo_economico='AMBBAG'` = fornecedor do grupo
+  (~30% do valor das entradas, ~60% das OCs) — o espelho do faturamento
+  interno, não somar. `dat_entrada` tem **hora**: o fim do período é
+  exclusivo no dia seguinte (`_aplicar_periodo_dia`). `cod_material` ≠
+  `sk_produto` (só ~65% casa). Sem unidade de medida: quantidade/preço médio
+  só com `materiais_distintos` = 1. OCs: foto atual, "atrasada" é pela
+  previsão do ERP (310 de 495). Prazo: média simples por parcela (sem valor).
+- **Despesas = o OMA** (`VW_QV_OMA_MATRIZ_MENSAL`), mas **só o título 600
+  (CUSTO FIXO)**: o filtro está no SQL do ETL; os demais títulos do OMA não
+  estão na gold (as docstrings dizem isso desde 11/12/2026, para o modelo
+  ligar "OMA" às tools `despesas_*`).
+- **Despesas:** meta e realizado em **linhas separadas**, meta sem repetição
+  (o smoke test guarda). `variacao` = realizado − meta (`vlr_diferenca` tem o
+  sinal oposto e não sai). Mês corrente e anterior incompletos (a tool avisa).
+  **A folha (pacote PESSOAL, `cod_pacote = 1`, ~53% do custo fixo) ENTRA
+  desde 11/12/2026**, a pedido da diretoria (de 04/12 a 11/12 era excluída).
+  `excluir_pessoal=True` nas duas tools devolve o custo fixo sem ela (2026:
+  R$ 62,5 mi com, R$ 29,2 mi sem). Única proteção: **dentro da folha, o
+  favorecido e a nota não saem** (`_FAVORECIDO`/`_COD_FAVORECIDO`/`_NOTA`):
+  267 linhas de 2026 trazem nome de pessoa física (autônomos, empreita,
+  indenização trabalhista, pró-labore). No agrupamento por fornecedor a folha
+  cai no grupo nulo, e o filtro `fornecedor` não a alcança (um nome buscado
+  revelaria o valor pago). O smoke test guarda a máscara, o filtro e que toda
+  conta de folha esteja no pacote 1 (a máscara é por pacote). Continua
+  visível, por decisão: seção × conta da folha (seção com uma pessoa só
+  mostra o salário dela) e a conta RETIRADA PRO LABORE (diretoria).
+- **Quadro de pessoal (exposto em 11/12/2026, a pedido da diretoria):** tool
+  `quadro_pessoal` (`erp/pessoal.py`, smoke test seção 38) — funcionários,
+  headcount, admissões, saídas, massa salarial e salário médio por **mês ×
+  (total|filial)**. A gold já é agregada (mês × filial × área, sem nome,
+  código, cargo nem salário individual); o smoke test falha se a tabela
+  ganhar coluna nova. **Piso de privacidade:** massa e salário médio saem
+  nulos em grupos com menos de `MIN_FUNCIONARIOS_MASSA` (5) funcionários; hoje
+  nenhum grupo fica abaixo (PROSPER tem 6–12). A massa é o **salário-base**
+  cadastrado (~R$ 1,5 mi/mês), não o custo da folha (~R$ 3 mi/mês no pacote
+  PESSOAL das despesas). `rescisoes_mes` não sai (data quase nunca
+  preenchida); saídas = `saidas_mes`, nula no 1º mês. Só 13 meses (desde
+  dez/2025), 7 filiais (sem GW e PROPACK PARAGUAI). A tabela tem coluna
+  `mes`: `GROUP BY mes` pega a coluna, não o alias (agrupe por
+  `dat_referencia`).
+- **Detalhe que cabe na conversa (16/12/2026, smoke test seção 39):** o
+  detalhe já existia, mas não cabia: 500 lançamentos de despesa eram ~100
+  mil tokens, e a manutenção de 2026 tem 3.454 lançamentos (7 páginas) — o
+  claude.ai paginava e acabava só somando. Três respostas: JSON sem
+  indentação em todas as tools; detalhe em tabela compacta (compras 547 → 118
+  mil caracteres por 500 itens, 20 de 32 colunas; despesas 355 → 111 mil,
+  11 colunas + meta/moeda só quando têm conteúdo) com `totais` do filtro
+  inteiro, para o modelo não paginar só para somar; e a abertura em níveis.
+  Nos níveis, as expressões saem como `g1..gN` (a `fato_despesas_industria`
+  tem colunas `mes`/`ano`: o alias com o nome do nível cairia na pegadinha do
+  GROUP BY) e a ordem é de relatório (cada nível pelo subtotal do seu ramo,
+  mês/ano cronológico, via window function); `grupos_no_filtro` conta as
+  combinações antes do `limite`. Lista de 1 nível devolve o formato antigo
+  (dicts com `grupo`). A unidade de medida das compras não entrou: a gold só
+  tem o código numérico (12, 1, 8...).
+- **Aberto no ETL:** `fato_quadro_pessoal.dpto_criado` vem 'OUTROS' em 100%
+  das linhas (a regra de área não pegou). Por isso a `quadro_pessoal` não
+  agrupa por área; quando o ETL corrigir, o agrupamento entra já sob o piso
+  (DIRETORIA com 2–3 pessoas exporia salários).
+
+### Fichas técnicas dos bags — FITEC (gold desde 02/12/2026)
+
+Tabelas `fitec*` no mesmo schema gold, mas **fora do ETL do lakehouse**: um
+serviço monitora a pasta das planilhas de ficha técnica (uma por cliente,
+`FITEC - <CLIENTE>.xlsx`) e regrava a ficha a cada alteração salva — dado
+quase em tempo real (`fitec_carga` = log de cada arquivo lido). Código em
+`erp/fitec.py`; smoke test seção 36. 3 tools: `fitec_fichas` (cabeçalho),
+`fitec_formulacao` (lista de materiais, com busca inversa por matéria-prima)
+e `fitec_revisoes` (histórico). As duas primeiras devolvem `totais` do filtro
+inteiro.
+- **Custo fora, de propósito (04/12/2026):** `fitec_custo_*` e `vw_fitec_custo*`
+  não são expostos — cobrem ~80% do peso, uma única data-base (05/10/2026),
+  `margem_kg` da planilha, e `fitec_custo_mp_erp` está vazia. O plano é
+  calcular o custo da ficha a partir das compras de MP
+  (`fato_compras_entrada`). O smoke test falha se sair coluna de custo/margem.
+  O `ambi_ro` não tem `SHOW VIEW`: a lógica das views de custo não é legível
+  daqui.
+- **Elo com o ERP é o produto:** `fitec.cod_sistema` (varchar numérico,
+  único) == `dim_produtos.sk_produto` em 990 de 1.093 fichas (91%); a
+  descrição do produto no ERP começa com o `num_fitec`. `cod_cliente` da
+  planilha **não** é o `sk_cliente` (75% vazio, formato '023.0017') e não sai;
+  o cliente da ficha é texto.
+- `num_fitec` = 'CFN-' + ≥3 dígitos (CFN-009, CFN-1165), sempre BAG;
+  `_num_fitec` normaliza '53'/'cfn 53'. Uma linha por ficha, na revisão
+  vigente.
+- Pesos: `peso_kg` do componente = quantidade × largura × altura ×
+  gramatura (kg/m²); `peso_bag_vazio_kg` = soma sem a embalagem (fecha em 98%
+  das fichas); `peso_total_pc_kg` inclui fardo/pallet rateado. LINHA,
+  IMPRESSÃO e INFORMATIVO são valores padrão da planilha.
+- `fitec_revisao` é preenchida à mão: data/revisão/solicitante vazios em ~1/3
+  das linhas, e o histórico pode estar incompleto (CFN-053 na REV17 com 2
+  revisões registradas).
 
 ## Decisão de arquitetura ERP
 
@@ -241,19 +421,48 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
   validada contra o dict whitelist `_GRUPOS_FATURAMENTO` (as expressões SQL são
   literais fixas, nunca input).
 - `servidor.py` — FastMCP em transport **streamable-http**. Importa o pacote
-  `erp` (+ `ndc` p/ o laticínio, + `busca` p/ a semântica) e expõe **30 tools**.
+  `erp` (+ `ndc` p/ o laticínio, + `busca` p/ a semântica) e expõe **48 tools**.
   Não fala com nenhum modelo nem usa chave Anthropic. Inventário das tools:
   - **Resolvers** (nome → sk): `buscar_cliente`, `buscar_vendedor`, `buscar_produto`.
   - **Cotações**: `cotacoes_abertas` (só abertas, por temperatura),
     `cotacoes_periodo` (todas, por período/status/situação), `resumo_cotacoes` (agregado).
   - **Pedidos**: `pedidos_periodo` (detalhe), `resumo_pedidos` (agregado).
-  - **Faturamento**: `faturamento_detalhe` (nota a nota), `resumo_faturamento` (agregado).
+  - **Faturamento**: `faturamento_detalhe` (nota a nota), `resumo_faturamento` (agregado);
+    param `clientes` terceiros|grupo|todos (faturamento interno).
   - **Amostras**: `amostras` (`tipo` faturadas|pedidos; **ignora** `GRUPO_NEGOCIO`).
   - **Carteira** (relatórios ativos/inativos): `carteira_resumo`, `carteira_clientes`.
   - **CRM de ações** (prefixo `crm_*`, o ESFORÇO comercial — views
     `vw_crm_acoes*`): `crm_resumo_acoes`, `crm_acoes`, param `escopo`
-    todas|sdr|vendedor. Pegadinhas na seção do schema (os escopos sdr e
+    todas|sdr|vendedor, + `motivo` (filtro e agrupamento, via tabela
+    `crm_acoes`). Pegadinhas na seção do schema (os escopos sdr e
     vendedor se sobrepõem — não somar).
+  - **CRM do BAG nas tabelas do app** (16/12/2026, `erp/crm.py`):
+    `crm_funil` (foto do kanban por etapa, níveis com responsável etc.),
+    `crm_funil_cards`, `crm_funil_movimentos` (histórico de etapa),
+    `crm_painel` (cobranças por pessoa + placar do dia) e
+    `crm_planos_acao`. Pegadinhas na seção do schema.
+  - **Compras** (grupo todo): `compras_resumo`, `compras_entradas`,
+    `compras_ordens_abertas` (lista + bloco `totais` do filtro inteiro),
+    `compras_prazo_pagamento`.
+  - **Despesas** (custo fixo **com a folha**, favorecido mascarado na folha;
+    `excluir_pessoal`; é o OMA, só o título 600):
+    `despesas_resumo`, `despesas_lancamentos`.
+  - **Detalhe de compras e despesas** (16/12/2026): `compras_resumo` e
+    `despesas_resumo` aceitam `agrupar_por` em **lista de até 3 níveis**
+    (tabela aberta, ex. fornecedor × conta × mês; `erp/agrupamento.py`);
+    `compras_entradas` e `despesas_lancamentos` respondem em **tabela
+    compacta** (`colunas` + uma lista por linha) com `totais` do filtro
+    inteiro, `linhas_no_filtro` e `proximo_offset`; `completo=True` traz
+    todas as colunas. Pegadinhas na seção do schema.
+  - **Quadro de pessoal** (agregado, com massa salarial; piso de 5
+    funcionários por grupo): `quadro_pessoal`.
+  - **FITEC** (fichas técnicas dos bags, das planilhas da engenharia, **sem
+    custo**): `fitec_fichas`, `fitec_formulacao` (exige filtro; busca inversa
+    por MP), `fitec_revisoes`. Elo com o ERP pelo `sk_produto`.
+  - **OPs das fábricas de bag** (`erp/producao.py`; tudo menos a 63_1, que é
+    das `propack_*`): `producao_ordens`, `producao_resumo` (padrão
+    `tipo='origem'`), `producao_familia` (árvore origem → derivadas, CTE
+    recursiva). Pegadinhas na seção da PROPACK (ordens de produção).
   - **Conhecimento**: `buscar_conhecimento` (semântica no ChromaDB, não ERP).
   - **PROPACK** (prefixo `propack_*`, 6 tools — filial 63_1, mesma gold do
     ERP com escopo de filial): `propack_pedidos`/`propack_resumo_pedidos`,
@@ -288,8 +497,15 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
   - `_capar()` limita `limite` a `[1, 500]` (`LIMITE_MAX`): `limite` vem do
     modelo (input não confiável) e sem teto permitiria exfiltrar a base inteira.
   - `@auditar` loga nome + argumentos de cada tool (rastreabilidade do piloto;
-    o "quem" virá com OAuth). `_serializar()` converte datas para ISO antes de
-    devolver ao modelo.
+    o "quem" virá com OAuth) e **devolve o resultado já em JSON compacto**
+    (desde 16/12/2026): o FastMCP serializa o dict com `indent=2`, o que
+    inflava as respostas em 25–70% (500 itens de compra = 547 mil caracteres).
+    Mesmo serializador (`pydantic_core.to_json`), mesmo conteúdo, sem
+    indentação. Só funciona porque nenhuma tool tem schema de saída (retorno
+    `dict` puro) — uma tool com retorno tipado receberia a string e falharia
+    na validação. `_serializar()` converte datas para ISO antes de devolver ao
+    modelo; nas tabelas compactas, `_celula()` também devolve Decimal como
+    número e tira a hora zerada das datas.
 - `busca.py` — busca semântica (fora das camadas do ERP): embute a consulta com
   o mesmo `bge-m3` da ingestão e consulta a coleção `ambi_conhecimento` (a
   mesma que o pipeline grava). Clientes ChromaDB/Ollama são singletons
@@ -332,6 +548,10 @@ Pegadinhas (confirmadas contra os dados em 17/11/2026):
   PROPACK desde 2025 e está **só nos pedidos**. Por isso as tools de
   faturamento avisam "só terceiros" e o fornecimento ao grupo se lê pelo
   `pct_atendimento` dos pedidos. O smoke test falha se o ETL mudar isso.
+  **Desde 04/12/2026** essas vendas estão na `fato_faturamento_interno`
+  (param `clientes='grupo'|'todos'` das tools `propack_*faturamento*`), que é
+  a visão completa: os pedidos não têm a AMBBAG sk 377 nem a PROPACK Brasil
+  (sk 6), e em 2026 a sk 377 faturou mais que a 1280.
 - **Margem sem custo.** Nas linhas TEXTIL/OUTROS da PROPACK o ERP não traz
   CPV e grava `vlr_unit_mc == vlr_liquido_unit` (margem ≈ 80% = preço
   inteiro). No escopo de filial, `_margem()` anula a margem onde
@@ -347,6 +567,34 @@ Pegadinhas (confirmadas contra os dados em 17/11/2026):
   `materiais_distintos`; com mais de 1, a soma não é volume. `status_op`:
   A/P ativas, C/F encerradas, há nulos (o significado exato de P e C não está
   documentado na origem). `cod_material` == `dim_produtos.sk_produto` (100%).
+- **OPs das fábricas de bag (desde 04/12/2026)** — mesma tabela, escopo
+  oposto: as tools `producao_*` cobrem tudo **menos** a 63_1 (60_1
+  Cafelândia, 60_2 CLI, 69_1 GW, 61_1 STE; `filial='63_1'` é recusada), então
+  as duas famílias nunca se sobrepõem. Smoke test seção 37. Pegadinhas
+  (confirmadas em 04/12/2026):
+  - **ORIGEM** = produto final (sem `op_origem`); **FILHA/derivada** =
+    componente cortado/impresso (`INT CORPO`, `INT ALCA`...; sempre com
+    `op_origem`). Até 3 níveis (a `INT IMPRESSAO` gera o corte do corpo):
+    `op_raiz` **não** é a raiz verdadeira nesses casos — a família é montada
+    por CTE recursiva. A família atravessa filiais (bag da GW cortado em 60_1).
+  - **Dados com ciclo:** 17 derivadas com `op_origem = num_op` e um ciclo de 2
+    OPs; 248 com pai fora da base (320 derivadas sem origem alcançável). A
+    CTE guarda o caminho (`FIND_IN_SET`) — sem isso entra em loop até o teto.
+  - Quantidade da derivada = peças do **componente** (4.000 bags = 16.000
+    alças): nunca somar com a origem; o resumo usa `tipo='origem'` por padrão.
+    Um componente pode ter várias derivadas (reprogramação/complemento).
+  - **"Origem BAG" não é só bag:** por `linha_produto`, CFN- (bag de linha),
+    AM- (amostra), GW- e INT (componente avulso, ~6% das peças). Bags =
+    `linha='CFN-'`. O `GRUPO_NEGOCIO` não se aplica (as derivadas são OUTROS
+    no cadastro e sumiriam).
+  - **Status não é "em produção":** muitas OPs nunca são encerradas (60_2:
+    1.143 das 1.444 origens ativas com mais de 90 dias; STE quase não
+    encerra) e o status da derivada é independente do da origem — as tools
+    devolvem `aviso`.
+  - Bag ↔ FITEC: `cod_material` == `fitec.cod_sistema` em 100% das OPs CFN.
+  - `des_geral` traz `\n` no fim em ~10% das OPs (`_DESC` limpa).
+  - A `dim_produtos` não tem índice: `EXISTS` correlacionado nela estoura o
+    timeout do Hostgator — use JOIN.
 - Cotações (5) e amostras (109) da PROPACK ficaram de fora de propósito
   (volume irrelevante).
 

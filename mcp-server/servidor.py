@@ -20,10 +20,12 @@ import json
 import logging
 import os
 import secrets
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
+from decimal import Decimal
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional, Union
 
+import pydantic_core
 from dotenv import load_dotenv
 
 # .env explícito (mesmo motivo do erp.conexao: CWD do serviço NSSM difere).
@@ -52,7 +54,16 @@ audit = logging.getLogger("mcp-server.audit")
 
 
 def auditar(func):
-    """Decorator que loga a invocação de uma tool antes de executá-la."""
+    """Decorator de TODAS as tools: loga a invocação e devolve o resultado em JSON compacto.
+
+    O FastMCP converte o dict devolvido com `pydantic_core.to_json(...,
+    indent=2)`: a indentação inflava as respostas (500 itens de compra eram
+    547 mil caracteres, ~150 mil tokens) e o claude.ai acabava resumindo em
+    vez de mostrar o detalhe. Aqui o resultado sai pelo MESMO serializador,
+    sem indentação — conteúdo idêntico (datas ISO, Decimal como string). Só
+    funciona porque nenhuma tool tem schema de saída (retorno `dict` puro): o
+    FastMCP repassa a string como texto, sem validar.
+    """
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         try:
@@ -60,7 +71,10 @@ def auditar(func):
         except Exception:  # noqa: BLE001 - log nunca pode derrubar a tool
             args_str = str(kwargs)
         audit.info("TOOL %s args=%s", func.__name__, args_str)
-        return func(*args, **kwargs)
+        resultado = func(*args, **kwargs)
+        if isinstance(resultado, (dict, list)):
+            return pydantic_core.to_json(resultado, fallback=str).decode()
+        return resultado
 
     return wrapper
 
@@ -136,6 +150,37 @@ def _serializar(linhas: list[dict]) -> list[dict]:
         }
         saida.append(convertida)
     return saida
+
+
+def _celula(valor: Any) -> Any:
+    """Valor das respostas em tabela: número como número, data sem a hora zerada."""
+    if isinstance(valor, Decimal):
+        return int(valor) if valor == valor.to_integral_value() else float(valor)
+    if isinstance(valor, datetime):
+        return valor.date().isoformat() if valor.time() == time.min else valor.isoformat()
+    if isinstance(valor, date):
+        return valor.isoformat()
+    return valor
+
+
+def _tabela(linhas: list[dict], colunas: list[str]) -> list[list]:
+    """Linhas em formato de tabela (uma lista por linha, na ordem de `colunas`).
+
+    Os nomes das colunas vão uma vez só, em vez de repetir em cada linha: o
+    detalhe de compras e despesas cabe ~3x mais linhas na mesma resposta.
+    """
+    return [[_celula(linha.get(c)) for c in colunas] for linha in linhas]
+
+
+def _celulas(linha: dict) -> dict:
+    """Um dict (ex.: `totais`) com os valores no formato das tabelas."""
+    return {chave: _celula(valor) for chave, valor in linha.items()}
+
+
+def _proximo_offset(offset: int, na_pagina: int, no_filtro: int) -> Optional[int]:
+    """Offset da próxima página, ou None quando a página chegou ao fim do filtro."""
+    proximo = offset + na_pagina
+    return proximo if na_pagina and proximo < no_filtro else None
 
 
 # --- Autenticação ------------------------------------------------------------
@@ -257,12 +302,13 @@ def resumo_faturamento(
     data_fim: date,
     agrupar_por: Literal[
         "vendedor", "cliente", "segmento", "segmento_cliente",
-        "produto", "linha", "uf", "mes",
+        "produto", "linha", "uf", "mes", "tipo_cliente",
     ] = "vendedor",
     sk_cliente: Optional[int] = None,
     sk_vendedor: Optional[int] = None,
     sk_produto: Optional[int] = None,
     segmento: Optional[str] = None,
+    clientes: Literal["terceiros", "grupo", "todos"] = "terceiros",
     limite: int = LIMITE_TOOL,
 ) -> dict:
     """Faturamento agregado num período (datas ISO), somando quantidade e R$.
@@ -286,6 +332,13 @@ def resumo_faturamento(
     `faturado_sem_margem` é o R$ das notas sem margem (pedido fora da base ou
     sem custo) — se for relevante frente ao `total_faturado`, diga isso ao
     citar a margem.
+    CLIENTES: 'terceiros' (padrão: clientes de fora do grupo), 'grupo'
+    (faturamento INTERNO: notas às empresas do grupo — AMBBAG, GW BAG,
+    PROPACK Brasil, Vera Food) ou 'todos' (as duas; `agrupar_por=
+    'tipo_cliente'` separa). No escopo BAG destas tools o interno é quase
+    nulo — a venda ao grupo é tecido/alça da PROPACK (use
+    propack_resumo_faturamento). Margem do interno só onde há custo (CPV):
+    quase sempre NULA, cai em `faturado_sem_margem`.
     """
     linhas = erp.resumo_faturamento(
         data_inicio=data_inicio,
@@ -296,8 +349,14 @@ def resumo_faturamento(
         sk_produto=sk_produto,
         segmento=segmento,
         limite=_capar(limite),
+        clientes=clientes,
     )
-    return {"total": len(linhas), "agrupado_por": agrupar_por, "resumo": _serializar(linhas)}
+    return {
+        "total": len(linhas),
+        "agrupado_por": agrupar_por,
+        "clientes": clientes,
+        "resumo": _serializar(linhas),
+    }
 
 
 @mcp.tool()
@@ -398,6 +457,7 @@ def faturamento_detalhe(
     sk_produto: Optional[int] = None,
     segmento: Optional[str] = None,
     sk_pedido: Optional[int] = None,
+    clientes: Literal["terceiros", "grupo", "todos"] = "terceiros",
     limite: int = LIMITE_TOOL,
     offset: int = 0,
 ) -> dict:
@@ -419,6 +479,9 @@ def faturamento_detalhe(
     `vlr_total_cpv`, `vlr_total_margem` (contribuição),
     `vlr_total_margem_liquida`; unitários do pedido `custo_operacional` e
     `vlr_comissao_unit` (R$/unid.). Nulos = pedido fora da base ou sem custo.
+    `clientes`: 'terceiros' (padrão), 'grupo' (faturamento INTERNO, notas às
+    empresas do grupo) ou 'todos'; cada nota traz `tipo_cliente` e
+    `sk_filial` (quem emitiu). Margem das notas internas só com CPV.
     """
     linhas = erp.faturamento_detalhe(
         data_inicio=data_inicio,
@@ -430,8 +493,14 @@ def faturamento_detalhe(
         sk_pedido=sk_pedido,
         limite=_capar(limite),
         offset=max(0, offset),
+        clientes=clientes,
     )
-    return {"total": len(linhas), "offset": max(0, offset), "faturamentos": _serializar(linhas)}
+    return {
+        "total": len(linhas),
+        "offset": max(0, offset),
+        "clientes": clientes,
+        "faturamentos": _serializar(linhas),
+    }
 
 
 @mcp.tool()
@@ -641,7 +710,7 @@ def crm_resumo_acoes(
     agrupar_por: Literal[
         "tipo_acao", "status", "vendedor", "autor", "perfil_autor", "vinculo",
         "cliente", "origem_cliente", "status_cliente", "potencial", "segmento",
-        "uf", "cidade", "nota", "mes", "ano", "semana", "dia",
+        "uf", "cidade", "nota", "motivo", "mes", "ano", "semana", "dia",
     ] = "tipo_acao",
     data_inicio: Optional[date] = None,
     data_fim: Optional[date] = None,
@@ -661,6 +730,7 @@ def crm_resumo_acoes(
     uf: Optional[str] = None,
     cidade: Optional[str] = None,
     nota_minima: Optional[int] = None,
+    motivo: Optional[str] = None,
     limite: int = LIMITE_TOOL,
 ) -> dict:
     """Ações do CRM comercial agregadas: produtividade da equipe (esforço).
@@ -676,10 +746,17 @@ def crm_resumo_acoes(
     `autor` = quem registrou a ação; `vendedor` = a quem a ação é atribuída
     (podem ser pessoas diferentes). perfil_autor: sdr|vendedor|gerente|
     assistente|diretoria. tipo_acao: ligacao|whatsapp|visita|proposta|followup|
-    email|reuniao|outro. status: REALIZADA|PENDENTE. origem_cliente:
-    ERP|PROSPECT. status_cliente: ATIVO|RISCO|NOVO. `segmento` é o segmento DO
-    CLIENTE (busca parcial). `sk_cliente`/`sk_vendedor` aceitam as chaves de
-    buscar_cliente/buscar_vendedor.
+    email|reuniao|reuniao_online|outro. status: REALIZADA|PENDENTE.
+    origem_cliente: ERP|PROSPECT. status_cliente: ATIVO|RISCO|NOVO. `segmento`
+    é o segmento DO CLIENTE (busca parcial). `sk_cliente`/`sk_vendedor` aceitam
+    as chaves de buscar_cliente/buscar_vendedor.
+    MOTIVO da ação (campo novo, preenchido desde 03/11/2026; antes é nulo):
+    prospeccao|relacionamento|pos_venda|homologacao|envio_proposta|
+    followup_proposta|fechamento|followup_entrega — filtro `motivo` e
+    agrupar_por='motivo' (o grupo nulo = ações sem motivo informado).
+    O escopo 'sdr' segue o perfil ATUAL de quem registrou: quem mudou de
+    perfil leva as ações antigas junto (em dez/2026 a Camila passou a
+    'vendedor' e as ações dela saíram do 'sdr').
     """
     linhas = erp.crm_resumo_acoes(
         escopo=escopo,
@@ -702,6 +779,7 @@ def crm_resumo_acoes(
         uf=uf,
         cidade=cidade,
         nota_minima=nota_minima,
+        motivo=motivo,
         limite=_capar(limite),
     )
     return {
@@ -734,6 +812,7 @@ def crm_acoes(
     uf: Optional[str] = None,
     cidade: Optional[str] = None,
     nota_minima: Optional[int] = None,
+    motivo: Optional[str] = None,
     limite: int = LIMITE_TOOL,
     offset: int = 0,
 ) -> dict:
@@ -746,8 +825,10 @@ def crm_acoes(
     data à frente). `apenas_atrasadas=True` traz só as pendências vencidas.
     Cada linha traz o alvo (cliente do ERP ou prospect), o vendedor atribuído,
     o autor do registro, a nota de efetividade e a `observacao` (texto livre,
-    truncada em 500 caracteres). `offset` pagina (some com `limite`).
-    Mesmo `escopo` e mesmos filtros de crm_resumo_acoes.
+    truncada em 500 caracteres), o `motivo` (desde 03/11/2026) e o
+    `plano_id` (ação criada por um plano de ação — ver crm_planos_acao).
+    `offset` pagina (some com `limite`). Mesmo `escopo` e mesmos filtros de
+    crm_resumo_acoes (inclusive `motivo`).
     """
     linhas = erp.crm_acoes(
         escopo=escopo,
@@ -769,6 +850,7 @@ def crm_acoes(
         uf=uf,
         cidade=cidade,
         nota_minima=nota_minima,
+        motivo=motivo,
         limite=_capar(limite),
         offset=max(0, offset),
     )
@@ -778,6 +860,325 @@ def crm_acoes(
         "escopo": escopo,
         "acoes": _serializar(linhas),
     }
+
+
+# --- CRM do BAG: funil, painel de cobranças e planos de ação ------------------
+# Lidos nas TABELAS do app de CRM (erp/crm.py; não há view gold para eles).
+# Mesmo universo das ações acima: clientes do ERP (sk_cliente) e prospects.
+QuadroFunil = Literal["vendedor", "sdr"]
+GrupoFunil = Literal["etapa", "responsavel", "status_cliente", "segmento", "uf", "origem"]
+GrupoPainel = Literal["tipo", "pessoa"]
+TipoCobranca = Literal[
+    "acao_vencida", "ativo_sem_ativ", "cot_abandonada", "cot_sem_followup",
+    "prospect_parado", "prospect_visitado", "sem_dono",
+]
+
+_COLUNAS_CARDS = [
+    "card_id", "etapa", "etapa_id", "responsavel", "sk_vendedor", "sk_cliente",
+    "prospect_id", "nom_cliente", "status_cliente", "segmento", "cidade", "uf",
+    "na_etapa_desde", "dias_na_etapa", "movimentos", "criado_em", "observacao",
+]
+_COLUNAS_MOVIMENTOS = [
+    "data", "quadro", "card_id", "sk_cliente", "prospect_id", "nom_cliente",
+    "de_etapa", "para_etapa", "movido_por",
+]
+_COLUNAS_COBRANCAS = [
+    "tipo", "pessoa", "alvo", "sk_cliente", "prospect_id", "acao_id",
+    "sk_cotacao", "tipo_acao", "data_referencia", "valor",
+]
+
+_DOC_ETAPAS = """ETAPAS (rótulo; o id entre parênteses quando difere):
+    quadro 'vendedor': Prospecção, Em Contato, Cotação Aberta, Negociação,
+    Negócio Fechado (recuperado), Sem Interesse, Negócio Perdido.
+    quadro 'sdr' (pré-vendas): Prospecção (identificado), Tentativa de
+    Contato, Prioridades (em_dialogo), Reunião / Visita (em_qualificacao),
+    Cotação Solicitada (entregue), Amostras (descartado), Homologação,
+    Negócio Fechado, Negócio Perdido, Stand by."""
+
+
+def _com_etapas(func):
+    """Põe a lista de etapas na docstring ANTES do registro (o FastMCP a lê ao registrar)."""
+    func.__doc__ = (func.__doc__ or "").replace("{etapas}", _DOC_ETAPAS)
+    return func
+
+
+@mcp.tool()
+@auditar
+@_com_etapas
+def crm_funil(
+    quadro: QuadroFunil = "vendedor",
+    agrupar_por: Union[GrupoFunil, list[GrupoFunil]] = "etapa",
+    responsavel: Optional[str] = None,
+    sk_vendedor: Optional[int] = None,
+    etapa: Optional[str] = None,
+    cliente: Optional[str] = None,
+    sk_cliente: Optional[int] = None,
+    origem: Optional[Literal["erp", "prospect"]] = None,
+    status_cliente: Optional[str] = None,
+    segmento: Optional[str] = None,
+    uf: Optional[str] = None,
+    parado_ha_dias: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Funil comercial do CRM do BAG (kanban): quantos clientes/prospects em cada etapa, HOJE.
+
+    Use para "como está o funil", "quantos em negociação", "funil por
+    vendedor", "o que está parado". É a FOTO atual dos quadros do CRM; para
+    o que mudou de etapa num período use crm_funil_movimentos, e para os
+    cards um a um crm_funil_cards.
+    `quadro`: 'vendedor' (funil de vendas, um card por cliente × vendedor) ou
+    'sdr' (pré-vendas, ~84% prospects; não tem vendedor nem status do
+    cliente). `responsavel` = vendedor dono do card (ou o SDR, no quadro sdr).
+    `agrupar_por`: etapa (na ordem do quadro), responsavel, status_cliente
+    (ATIVO|RISCO|NOVO|INATIVO), segmento (do cliente, grafias
+    inconsistentes), uf, origem (ERP|PROSPECT) — ou LISTA de até 3 níveis,
+    ex. ['responsavel', 'etapa'].
+    Por grupo: cards, clientes_erp, prospects, parados_30d (na mesma etapa há
+    mais de 30 dias), dias_na_etapa_medio, movidos_30d (mudaram de etapa nos
+    últimos 30 dias), ultima_movimentacao. `totais` = filtro inteiro.
+    "Na etapa desde" = última mudança de etapa; o histórico só começa em
+    06/08/2026 — antes disso conta da criação do card (é um teto).
+    {etapas}
+    Filtro `etapa` aceita o rótulo ou o id. `parado_ha_dias` = no mínimo N
+    dias na etapa atual. Resposta em TABELA: `colunas` + `resumo`.
+    """
+    linhas, grupos, totais = erp.crm_funil_resumo(
+        quadro=quadro,
+        agrupar_por=agrupar_por,
+        responsavel=responsavel,
+        sk_vendedor=sk_vendedor,
+        etapa=etapa,
+        cliente=cliente,
+        sk_cliente=sk_cliente,
+        origem=origem,
+        status_cliente=status_cliente,
+        segmento=segmento,
+        uf=uf,
+        parado_ha_dias=parado_ha_dias,
+        limite=_capar(limite),
+    )
+    niveis = [agrupar_por] if isinstance(agrupar_por, str) else list(agrupar_por)
+    return {"quadro": quadro, "totais": _celulas(totais), **_resposta_niveis(linhas, niveis, grupos)}
+
+
+@mcp.tool()
+@auditar
+@_com_etapas
+def crm_funil_cards(
+    quadro: QuadroFunil = "vendedor",
+    responsavel: Optional[str] = None,
+    sk_vendedor: Optional[int] = None,
+    etapa: Optional[str] = None,
+    cliente: Optional[str] = None,
+    sk_cliente: Optional[int] = None,
+    origem: Optional[Literal["erp", "prospect"]] = None,
+    status_cliente: Optional[str] = None,
+    segmento: Optional[str] = None,
+    uf: Optional[str] = None,
+    parado_ha_dias: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """Cards do funil do CRM do BAG um a um: em que etapa está cada cliente/prospect.
+
+    Use para "quem está em negociação", "clientes da Jessica em cotação
+    aberta", "em que etapa está o cliente X", "o que está parado há mais de
+    60 dias". Mesmos filtros de crm_funil. Ordem: etapa do quadro, depois os
+    mais parados. Cada card: etapa (rótulo e id), responsavel, sk_cliente
+    (ou prospect_id), cliente, status_cliente, segmento, cidade/uf,
+    na_etapa_desde, dias_na_etapa, movimentos (mudanças de etapa
+    registradas) e a observação do card (truncada).
+    Resposta em TABELA: `colunas` + `cards`; `cards_no_filtro` e
+    `proximo_offset` para paginar.
+    {etapas}
+    """
+    offset = max(0, offset)
+    linhas, no_filtro = erp.crm_funil_cards(
+        quadro=quadro,
+        responsavel=responsavel,
+        sk_vendedor=sk_vendedor,
+        etapa=etapa,
+        cliente=cliente,
+        sk_cliente=sk_cliente,
+        origem=origem,
+        status_cliente=status_cliente,
+        segmento=segmento,
+        uf=uf,
+        parado_ha_dias=parado_ha_dias,
+        limite=_capar(limite),
+        offset=offset,
+    )
+    return {
+        "quadro": quadro,
+        "cards_no_filtro": no_filtro,
+        "offset": offset,
+        "total": len(linhas),
+        "proximo_offset": _proximo_offset(offset, len(linhas), no_filtro),
+        "colunas": _COLUNAS_CARDS,
+        "cards": _tabela(linhas, _COLUNAS_CARDS),
+    }
+
+
+@mcp.tool()
+@auditar
+@_com_etapas
+def crm_funil_movimentos(
+    quadro: Optional[QuadroFunil] = None,
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    de_etapa: Optional[str] = None,
+    para_etapa: Optional[str] = None,
+    movido_por: Optional[str] = None,
+    cliente: Optional[str] = None,
+    sk_cliente: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """Mudanças de etapa no funil do CRM do BAG (histórico desde 06/08/2026).
+
+    Use para "quem avançou no funil este mês", "quantos foram para Negócio
+    Fechado", "o que a Alanna moveu", "quantos saíram de Cotação Aberta".
+    `quadro` 'vendedor'|'sdr' (omita para os dois). `de_etapa`/`para_etapa`
+    aceitam rótulo ou id. Destino '(saiu do quadro)' = o card foi retirado
+    (ex.: prospect que o SDR passou adiante). `transicoes` = contagem de cada
+    de -> para no filtro inteiro (até 100); `movimentos` = os eventos, do
+    mais recente, em TABELA (`colunas` + `movimentos`), com
+    `movimentos_no_filtro` e `proximo_offset`.
+    {etapas}
+    """
+    offset = max(0, offset)
+    linhas, no_filtro, transicoes = erp.crm_funil_movimentos(
+        quadro=quadro,
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        de_etapa=de_etapa,
+        para_etapa=para_etapa,
+        movido_por=movido_por,
+        cliente=cliente,
+        sk_cliente=sk_cliente,
+        limite=_capar(limite),
+        offset=offset,
+    )
+    return {
+        "movimentos_no_filtro": no_filtro,
+        "transicoes": [_celulas(t) for t in transicoes],
+        "offset": offset,
+        "total": len(linhas),
+        "proximo_offset": _proximo_offset(offset, len(linhas), no_filtro),
+        "colunas": _COLUNAS_MOVIMENTOS,
+        "movimentos": _tabela(linhas, _COLUNAS_MOVIMENTOS),
+    }
+
+
+@mcp.tool()
+@auditar
+def crm_painel(
+    data: Optional[date] = None,
+    agrupar_por: Union[GrupoPainel, list[GrupoPainel]] = "tipo",
+    tipo: Optional[TipoCobranca] = None,
+    pessoa: Optional[str] = None,
+    listar: bool = False,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """Painel de cobranças do CRM do BAG: pendências de cada pessoa e o placar do dia.
+
+    Use para "o que está pendente com cada vendedor", "cotações abandonadas",
+    "clientes sem dono", "quanto está em risco", "cobranças do Marcel". É
+    uma FOTO diária gerada pelo app de CRM (desde 15/12/2026): `data` pega a
+    foto daquele dia ou a anterior mais próxima; omita para a mais recente.
+    `datas` mostra as fotos existentes.
+    TIPOS (`tipo`): acao_vencida (ação PENDENTE com data passada),
+    ativo_sem_ativ (cliente ativo sem atividade no CRM), cot_abandonada e
+    cot_sem_followup (cotações em aberto sem andamento), prospect_parado,
+    prospect_visitado (prospect visitado pendente de seguimento), sem_dono
+    (cliente sem vendedor; a pessoa é 'GESTOR'). Os prazos de cada regra
+    estão no app, não na base.
+    `valor` = R$ em jogo: total da cotação nas cot_*, valor do cliente
+    calculado pelo app nas demais, 0 nos prospects. Não some valor de tipos
+    diferentes: o mesmo cliente pode aparecer em vários.
+    `placar` = KPIs do dia, cada um com `descricao`; os marcados "não
+    confirmado" não devem ser interpretados nem citados como métrica.
+    Resumo em TABELA por `agrupar_por` ('tipo', 'pessoa' ou
+    ['pessoa', 'tipo']). `listar=True` traz os itens (maior valor primeiro)
+    com o alvo: cliente/prospect, sk_cliente, acao_id ou sk_cotacao, e a
+    data da ação/cotação — `itens_no_filtro` e `proximo_offset` paginam.
+    """
+    offset = max(0, offset)
+    painel = erp.crm_painel(
+        data=data,
+        agrupar_por=agrupar_por,
+        tipo=tipo,
+        pessoa=pessoa,
+        listar=listar,
+        limite=_capar(limite),
+        offset=offset,
+    )
+    niveis = [agrupar_por] if isinstance(agrupar_por, str) else list(agrupar_por)
+    resposta: dict[str, Any] = {
+        "data": _celula(painel["data"]),
+        "datas": _celulas(painel["datas"]) if painel["datas"] else None,
+        "placar": [_celulas(k) for k in painel["placar"]],
+        **_resposta_niveis(painel["linhas"], niveis, painel["grupos"]),
+    }
+    if painel["data"] is None:
+        resposta["aviso"] = "Não há foto do painel até essa data."
+    if listar:
+        itens = painel["itens"]
+        resposta.update(
+            itens_no_filtro=painel["itens_no_filtro"],
+            offset=offset,
+            proximo_offset=_proximo_offset(offset, len(itens), painel["itens_no_filtro"]),
+            colunas_itens=_COLUNAS_COBRANCAS,
+            itens=_tabela(itens, _COLUNAS_COBRANCAS),
+        )
+    return resposta
+
+
+@mcp.tool()
+@auditar
+def crm_planos_acao(
+    responsavel: Optional[str] = None,
+    sk_vendedor: Optional[int] = None,
+    status: Optional[str] = None,
+    incluir_excluidos: bool = False,
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    cliente: Optional[str] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Planos de ação do CRM do BAG: o que o gestor pediu a cada vendedor e o andamento.
+
+    Use para "quais planos de ação estão em andamento", "o plano da Camila",
+    "os itens do plano foram feitos?". Cada plano: vendedor, região,
+    período (mensal|semanal) e vigência, objetivo, status (ACEITO,
+    EXCLUIDO...), quem criou, quando foi aceito, e os `itens` (cliente,
+    tipo de ação, data prevista, prioridade, meta, aceito) com o andamento
+    da ação gerada no CRM (`status_acao` REALIZADA|PENDENTE, `atrasada`).
+    Contagens por plano: itens_total, itens_aceitos, itens_com_acao,
+    acoes_realizadas, acoes_pendentes, acoes_atrasadas. Item com acao_id e
+    status_acao nulo = a ação foi apagada no CRM.
+    Planos EXCLUIDO ficam fora (incluir_excluidos=True os traz). Período =
+    planos cuja vigência cruza data_inicio..data_fim. `responsavel` =
+    vendedor do plano (trecho do nome); `cliente` = planos com item desse
+    cliente. Volume pequeno: começou em 28/10/2026.
+    """
+    planos = erp.crm_planos_acao(
+        responsavel=responsavel,
+        sk_vendedor=sk_vendedor,
+        status=status,
+        incluir_excluidos=incluir_excluidos,
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        cliente=cliente,
+        limite=_capar(limite),
+    )
+    saida = []
+    for plano in planos:
+        itens = [_celulas(i) for i in plano.pop("itens")]
+        saida.append({**_celulas(plano), "itens": itens})
+    return {"total": len(saida), "planos": saida}
+
 
 
 @mcp.tool()
@@ -1221,6 +1622,12 @@ _AVISO_ESCOPO_PROPACK = (
     "tecido, alça e demais itens sem CPV vêm com margem NULA — não estime."
 )
 
+_AVISO_SO_TERCEIROS_PROPACK = (
+    "Só vendas a TERCEIROS. As vendas às empresas do grupo (AMBBAG etc.), a "
+    "maior parte do faturamento da PROPACK, estão em clientes='grupo'; o total "
+    "é clientes='todos'."
+)
+
 
 @mcp.tool()
 @auditar
@@ -1236,8 +1643,10 @@ def propack_pedidos(
 ) -> dict:
     """PROPACK (filial 63_1): pedidos emitidos num período (datas ISO), linha a linha.
 
-    Use para pedidos da PROPACK — inclusive o fornecimento às empresas do
-    grupo (a AMBBAG é a maior cliente). `apenas_pendentes=True` traz só status
+    Use para pedidos da PROPACK, inclusive à AMBBAG (sk 1280). ATENÇÃO: o ETL
+    tira dos pedidos a AMBBAG sk 377 e a PROPACK Brasil (sk 6) — o
+    fornecimento a elas só aparece no faturamento interno
+    (propack_faturamento_detalhe com clientes='grupo'). `apenas_pendentes=True` traz só status
     PENDENTE. `sk_cliente`/`sk_produto` filtram (resolva antes com
     buscar_cliente/buscar_produto); `sk_pedido` traz um pedido. `offset`
     pagina. Para totais use propack_resumo_pedidos.
@@ -1281,11 +1690,12 @@ def propack_resumo_pedidos(
 ) -> dict:
     """PROPACK (filial 63_1): pedidos agregados num período (datas ISO).
 
-    Use para "quanto a PROPACK vendeu/forneceu", rankings e evolução mensal.
-    É a ÚNICA visão do fornecimento ao grupo (AMBBAG etc.): esses clientes não
-    estão no faturamento (ver propack_resumo_faturamento). Para "quanto já foi
-    entregue/faturado" desse fornecimento use `pct_atendimento` (qtd faturada
-    ÷ qtd pedida, FRAÇÃO) e `total_pendente`, e diga que é visão de pedido.
+    Use para carteira, pendências e evolução de pedidos da PROPACK. Para
+    "quanto a PROPACK faturou/forneceu ao grupo" use propack_resumo_faturamento
+    com clientes='grupo' ou 'todos' — é mais completo: o ETL tira dos pedidos
+    a AMBBAG sk 377 e a PROPACK Brasil (sk 6), que estão no faturamento
+    interno (em 2026 a sk 377 faturou mais que a sk 1280). Aqui a AMBBAG é só a
+    sk 1280. `pct_atendimento` = qtd faturada ÷ qtd pedida (FRAÇÃO).
     `agrupar_por`: produto, linha (de produto: TC, TL, ALCA, CADA, PPH-...),
     negocio (TEXTIL/OUTROS/BAG/LINER), cliente, vendedor, status, uf ou mes.
     Devolve por grupo: qtd de linhas, qtd total, valor do pedido, valor
@@ -1322,20 +1732,22 @@ def propack_faturamento_detalhe(
     sk_cliente: Optional[int] = None,
     sk_produto: Optional[int] = None,
     sk_pedido: Optional[int] = None,
+    clientes: Literal["terceiros", "grupo", "todos"] = "terceiros",
     limite: int = LIMITE_TOOL,
     offset: int = 0,
 ) -> dict:
     """PROPACK (filial 63_1): notas fiscais num período (datas ISO), nota a nota.
 
-    ATENÇÃO: NÃO contém o faturamento para empresas do grupo (AMBBAG, GW BAG,
-    PROPACK Brasil...) — o ETL exclui esses clientes do faturamento. Mostra só
-    vendas a terceiros. Para o fornecimento ao grupo use propack_pedidos.
-    Filtros opcionais por cliente/produto; `sk_pedido` traz as notas de um
-    pedido (`sk_pedido_origem`). `offset` pagina. Campos iguais aos de
-    faturamento_detalhe: receita líquida é `vlr_receita_liquida` (NÃO
-    `vlr_faturado`, que é bruto − IPI); margem do pedido de origem
-    proporcional à quantidade da nota — só nas notas com custo
-    (`vlr_total_cpv`, hoje só BAG/CFN-); nas demais vem NULA.
+    `clientes`: 'terceiros' (padrão: só clientes de fora do grupo), 'grupo'
+    (faturamento INTERNO: notas às empresas do grupo — AMBBAG sk 377 e 1280,
+    GW BAG... — a MAIOR parte do faturamento da PROPACK) ou 'todos'. Cada
+    nota traz `tipo_cliente`. Filtros opcionais por cliente/produto;
+    `sk_pedido` traz as notas de um pedido (`sk_pedido_origem`). `offset`
+    pagina. Campos iguais aos de faturamento_detalhe: receita líquida é
+    `vlr_receita_liquida` (NÃO `vlr_faturado`, que é bruto − IPI); margem do
+    pedido de origem proporcional à quantidade da nota — só nas notas com
+    custo (`vlr_total_cpv`, hoje só BAG/CFN-); nas demais, e em quase todo o
+    interno, vem NULA.
     """
     linhas = erp.faturamento_detalhe(
         data_inicio=data_inicio,
@@ -1346,14 +1758,18 @@ def propack_faturamento_detalhe(
         limite=_capar(limite),
         offset=max(0, offset),
         filial=erp.FILIAL_PROPACK,
+        clientes=clientes,
     )
-    return {
+    resposta: dict = {
         "total": len(linhas),
         "offset": max(0, offset),
+        "clientes": clientes,
         "escopo": _AVISO_ESCOPO_PROPACK,
-        "aviso": "Sem as vendas a empresas do grupo (excluídas no ETL).",
-        "faturamentos": _serializar(linhas),
     }
+    if clientes == "terceiros":
+        resposta["aviso"] = _AVISO_SO_TERCEIROS_PROPACK
+    resposta["faturamentos"] = _serializar(linhas)
+    return resposta
 
 
 @mcp.tool()
@@ -1363,25 +1779,29 @@ def propack_resumo_faturamento(
     data_fim: date,
     agrupar_por: Literal[
         "produto", "linha", "negocio", "cliente", "vendedor", "uf", "mes",
+        "tipo_cliente",
     ] = "produto",
     sk_cliente: Optional[int] = None,
     sk_produto: Optional[int] = None,
+    clientes: Literal["terceiros", "grupo", "todos"] = "terceiros",
     limite: int = LIMITE_TOOL,
 ) -> dict:
     """PROPACK (filial 63_1): faturamento agregado num período (datas ISO).
 
-    ATENÇÃO: só VENDAS A TERCEIROS. O faturamento para empresas do grupo
-    (AMBBAG, GW BAG, PROPACK Brasil...) — a maior parte do negócio da
-    PROPACK — NÃO está aqui: o ETL exclui esses clientes do faturamento. Ao
-    responder "quanto a PROPACK faturou", diga isso e complemente com
-    propack_resumo_pedidos (visão de pedido do fornecimento ao grupo).
+    `clientes`: 'terceiros' (padrão: só clientes de fora do grupo), 'grupo'
+    (faturamento INTERNO: notas às empresas do grupo — AMBBAG sk 377 e 1280,
+    GW BAG, PROPACK Brasil...) ou 'todos'. O interno é a MAIOR parte do
+    negócio da PROPACK (~86% do faturado de 2026). Para "quanto a PROPACK
+    faturou" use clientes='todos' — é como o Qlik soma — e
+    agrupar_por='tipo_cliente' para separar terceiros de grupo.
     `agrupar_por`: produto, linha, negocio (TEXTIL/OUTROS/BAG/LINER), cliente,
-    vendedor, uf ou mes. Campos iguais aos de resumo_faturamento: receita
-    líquida é `total_receita_liquida`; tributos e margem do faturado;
-    `pct_margem*` PONDERADOS em FRAÇÃO sobre as notas com margem;
-    `faturado_sem_margem` = R$ das notas sem margem. Margem só nas notas com
-    custo (CPV) — hoje só o BAG (CFN-); o resto cai em `faturado_sem_margem`,
-    que na PROPACK é a maior parte: diga isso ao citar margem.
+    vendedor, uf, mes ou tipo_cliente. Campos iguais aos de
+    resumo_faturamento: receita líquida é `total_receita_liquida`; tributos e
+    margem do faturado; `pct_margem*` PONDERADOS em FRAÇÃO sobre as notas com
+    margem; `faturado_sem_margem` = R$ das notas sem margem. Margem só nas
+    notas com custo (CPV) — hoje só o BAG (CFN-) de terceiros; o interno
+    (tecido, alça) vem sem margem. Na PROPACK `faturado_sem_margem` é a maior
+    parte: diga isso ao citar margem.
     """
     linhas = erp.resumo_faturamento(
         data_inicio=data_inicio,
@@ -1391,14 +1811,18 @@ def propack_resumo_faturamento(
         sk_produto=sk_produto,
         limite=_capar(limite),
         filial=erp.FILIAL_PROPACK,
+        clientes=clientes,
     )
-    return {
+    resposta: dict = {
         "total": len(linhas),
         "agrupado_por": agrupar_por,
+        "clientes": clientes,
         "escopo": _AVISO_ESCOPO_PROPACK,
-        "aviso": "Sem as vendas a empresas do grupo (excluídas no ETL).",
-        "resumo": _serializar(linhas),
     }
+    if clientes == "terceiros":
+        resposta["aviso"] = _AVISO_SO_TERCEIROS_PROPACK
+    resposta["resumo"] = _serializar(linhas)
+    return resposta
 
 
 @mcp.tool()
@@ -1464,6 +1888,846 @@ def propack_resumo_producao(
         limite=_capar(limite),
     )
     return {"total": len(linhas), "agrupado_por": agrupar_por, "resumo": _serializar(linhas)}
+
+
+# --- Compras (grupo todo; o filtro BAG não se aplica) -------------------------
+# Fatos de compras da gold (ETL de7050f). `filial` aqui é FILTRO vindo do
+# modelo (validado em erp.repositorio._validar_filial) — essas tabelas não têm
+# escopo de negócio a proteger, diferente do `filial` das tools propack_*.
+GrupoCompras = Literal[
+    "fornecedor", "material", "subgrupo", "grupo", "origem", "filial",
+    "comprador", "uf", "tipo_tecido", "tipo_resina", "mes",
+]
+
+# Detalhe compacto das entradas (padrão de compras_entradas): o essencial para
+# ler a nota. `completo=True` devolve todas as colunas do repositório.
+_COLUNAS_ENTRADAS = [
+    "dat_entrada", "filial", "num_nota_entrada", "fornecedor", "grupo_economico",
+    "cod_material", "material", "des_subgrupo", "qtd_entrada",
+    "vlr_unitario_entrada", "vlr_unit_liq", "vlr_total_entrada", "vlr_total_liq",
+    "vlr_icms_fiscal", "vlr_ipi", "vlr_pis", "vlr_cofins", "vlr_rateio_frete",
+    "cod_ordem_compra", "nome_comprador",
+]
+
+
+def _niveis(agrupar_por: Union[str, list[str]]) -> Union[str, list[str]]:
+    """Lista de um nível só vira a chave simples (resposta no formato de sempre)."""
+    if isinstance(agrupar_por, list) and len(agrupar_por) == 1:
+        return agrupar_por[0]
+    return agrupar_por
+
+
+def _resposta_niveis(linhas: list[dict], niveis: list[str], grupos: int) -> dict:
+    """Resposta do resumo em vários níveis: tabela + combinações existentes."""
+    colunas = list(linhas[0]) if linhas else list(niveis)
+    return {
+        "agrupado_por": niveis,
+        "grupos_no_filtro": grupos,
+        "total": len(linhas),
+        "colunas": colunas,
+        "resumo": _tabela(linhas, colunas),
+    }
+
+
+@mcp.tool()
+@auditar
+def compras_resumo(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: Union[GrupoCompras, list[GrupoCompras]] = "fornecedor",
+    filial: Optional[str] = None,
+    origem: Optional[Literal["externo", "grupo"]] = None,
+    fornecedor: Optional[str] = None,
+    material: Optional[str] = None,
+    cod_material: Optional[int] = None,
+    subgrupo: Optional[str] = None,
+    comprador: Optional[str] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Compras (NFs de entrada de matéria-prima e insumos) agregadas num período (datas ISO).
+
+    Use para "quanto compramos", "maiores fornecedores", "preço médio da
+    resina", evolução mensal. Grupo todo (empresas 60 e 63, desde 2024): o
+    filtro BAG das tools de venda NÃO se aplica. `agrupar_por`: fornecedor,
+    material, subgrupo (TECIDO, RESINAS, LINER, ALCA, FIO DE COSTURA...),
+    grupo (MATERIA PRIMA / INSUMOS DE PRODUCAO), origem (EXTERNO x AMBBAG =
+    fornecedor do grupo), filial, comprador, uf (do fornecedor), tipo_tecido,
+    tipo_resina (PP/PE) ou mes. Filtros: `filial` (sk_filial: '60_1'
+    CAFELANDIA, '60_2'/'60_4' CLI, '63_1' PROPACK), `origem` ('externo' |
+    'grupo'), `cod_material`, e por TRECHO do nome: `fornecedor`, `material`,
+    `subgrupo`, `comprador`.
+    VALORES: `total_entrada` = valor da mercadoria nas notas (com ICMS, PIS e
+    COFINS embutidos; IPI à parte, em `total_ipi`); `total_liquido` = custo
+    SEM os impostos recuperáveis (ICMS, PIS, COFINS) — é o custo de compra.
+    `quantidade` e `preco_medio_*` só são volume/preço com
+    `materiais_distintos` = 1 (cada material tem sua unidade).
+    FORNECEDORES DO GRUPO (origem 'grupo': PROPACK vendendo tecido à AMBBAG
+    etc.) são ~30% do valor e são o ESPELHO do faturamento interno — não some
+    os dois. Para compras de fora do grupo use origem='externo'.
+    ABERTURA EM NÍVEIS (detalhe sem ir nota a nota): `agrupar_por` aceita uma
+    LISTA de 2 ou 3 níveis, ex. ['fornecedor', 'material'], ['subgrupo',
+    'fornecedor', 'mes'], ['material', 'mes']. A resposta vira TABELA:
+    `colunas` (os níveis, depois os valores) + `resumo` (uma lista por
+    combinação, na ordem de `colunas`), em ordem de relatório — em cada
+    nível o maior total_entrada primeiro, o mês em ordem cronológica.
+    `grupos_no_filtro` = combinações existentes; se for maior que `total`, a
+    tabela foi cortada: aumente `limite` (até 500) ou filtre. Prefira isto a
+    paginar compras_entradas quando pedirem "detalhado/aberto por X e Y".
+    """
+    filtros = dict(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        filial=filial,
+        origem=origem,
+        fornecedor=fornecedor,
+        material=material,
+        cod_material=cod_material,
+        subgrupo=subgrupo,
+        comprador=comprador,
+        limite=_capar(limite),
+    )
+    agrupar_por = _niveis(agrupar_por)
+    if isinstance(agrupar_por, list):
+        linhas, grupos = erp.compras_resumo_niveis(agrupar_por=agrupar_por, **filtros)
+        return _resposta_niveis(linhas, agrupar_por, grupos)
+    linhas = erp.compras_resumo(agrupar_por=agrupar_por, **filtros)
+    return {"total": len(linhas), "agrupado_por": agrupar_por, "resumo": _serializar(linhas)}
+
+
+@mcp.tool()
+@auditar
+def compras_entradas(
+    data_inicio: date,
+    data_fim: date,
+    filial: Optional[str] = None,
+    origem: Optional[Literal["externo", "grupo"]] = None,
+    fornecedor: Optional[str] = None,
+    material: Optional[str] = None,
+    cod_material: Optional[int] = None,
+    subgrupo: Optional[str] = None,
+    comprador: Optional[str] = None,
+    num_nota: Optional[int] = None,
+    ordem_compra: Optional[int] = None,
+    completo: bool = False,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """Compras ITEM A ITEM: itens de NF de entrada num período (datas ISO), mais recentes primeiro.
+
+    Use para ver as notas em si (fornecedor, material, quantidade, preço,
+    impostos, OC de origem, comprador). Para totais e rankings use
+    compras_resumo; para uma tabela "aberta" (fornecedor × material × mês)
+    sem ir item a item, compras_resumo com `agrupar_por` em lista. Filtros
+    iguais aos de compras_resumo, mais `num_nota` (número da NF de entrada —
+    repete entre fornecedores, combine com `fornecedor`) e `ordem_compra`
+    (código da OC).
+    RESPOSTA EM TABELA: `colunas` (nomes) + `itens` (uma lista por item, na
+    ordem de `colunas`). `totais` soma TODO o filtro, não só a página (itens,
+    notas, fornecedores, total_entrada, total_liquido, impostos): use-o para
+    valores e contagens em vez de paginar tudo. Paginação: `linhas_no_filtro`
+    e `proximo_offset` (nulo = acabou). Por item: `vlr_total_entrada`
+    (mercadoria, com ICMS/PIS/COFINS; IPI à parte em `vlr_ipi`),
+    `vlr_total_liq` (custo sem impostos recuperáveis), `vlr_unitario_entrada`
+    e `vlr_unit_liq` (R$/unidade do material), impostos em R$ (TOTAIS do
+    item), `vlr_rateio_frete`, `cod_ordem_compra`. `grupo_economico` AMBBAG =
+    fornecedor do grupo. `completo=True` traz também emissão, hora da
+    entrada, tipo de nota, código/fantasia/cidade/UF do fornecedor, grupo,
+    tipo de tecido/resina e `per_icms`/`per_ipi` (PONTO PERCENTUAL, 18 = 18%)
+    — use só para poucas notas.
+    """
+    filtros = dict(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        filial=filial,
+        origem=origem,
+        fornecedor=fornecedor,
+        material=material,
+        cod_material=cod_material,
+        subgrupo=subgrupo,
+        comprador=comprador,
+        num_nota=num_nota,
+        ordem_compra=ordem_compra,
+    )
+    offset = max(0, offset)
+    totais = erp.totais_entradas(**filtros)
+    linhas = erp.compras_entradas(**filtros, limite=_capar(limite), offset=offset)
+    if completo:
+        colunas = list(linhas[0]) if linhas else list(_COLUNAS_ENTRADAS)
+    else:
+        colunas = _COLUNAS_ENTRADAS
+        for linha in linhas:
+            linha["filial"] = f"{linha['sk_filial']} {linha['nome_filial'] or ''}".strip()
+            if isinstance(linha["dat_entrada"], datetime):
+                linha["dat_entrada"] = linha["dat_entrada"].date()
+    no_filtro = int(totais.get("itens") or 0)
+    return {
+        "totais": _celulas(totais),
+        "linhas_no_filtro": no_filtro,
+        "offset": offset,
+        "total": len(linhas),
+        "proximo_offset": _proximo_offset(offset, len(linhas), no_filtro),
+        "colunas": colunas,
+        "itens": _tabela(linhas, colunas),
+    }
+
+
+@mcp.tool()
+@auditar
+def compras_ordens_abertas(
+    tipo_oc: Optional[Literal["MP", "FRETE"]] = None,
+    apenas_atrasadas: bool = False,
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    filial: Optional[str] = None,
+    origem: Optional[Literal["externo", "grupo"]] = None,
+    fornecedor: Optional[str] = None,
+    material: Optional[str] = None,
+    cod_material: Optional[int] = None,
+    comprador: Optional[str] = None,
+    ordem_compra: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """Ordens de compra PENDENTES (saldo a receber), da chegada prevista mais próxima à mais distante.
+
+    Use para "o que temos a receber", "OCs atrasadas", "quando chega a
+    resina". É a FOTO ATUAL (sem histórico; `totais.foto_de` = hora da
+    carga), uma linha por OC × material, empresas 60, 61, 63 e 69.
+    `totais` soma TODAS as linhas do filtro, não só a página — use-o para
+    valores e contagens. `tipo_oc`: 'MP' (matéria-prima) ou 'FRETE'.
+    `apenas_atrasadas`: previsão de chegada já passou (`dias_atraso` > 0).
+    Muitas OCs ficam com a previsão vencida no ERP: "atrasada" é pela data do
+    ERP, não confirmação de que o material não chegou — diga isso. Período
+    (datas ISO, opcional) sobre a PREVISÃO DE CHEGADA. Demais filtros como em
+    compras_resumo. `vlr_saldo_liquido`: em MP é SEM os 9,25% de PIS/COFINS;
+    em FRETE, o líquido da OC. `flg_aprovada` 'S' = aprovada. `origem`
+    'grupo' = OC a empresa do grupo (PROPACK etc.).
+    """
+    filtros = dict(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        tipo_oc=tipo_oc,
+        filial=filial,
+        origem=origem,
+        fornecedor=fornecedor,
+        material=material,
+        cod_material=cod_material,
+        comprador=comprador,
+        apenas_atrasadas=apenas_atrasadas,
+        ordem_compra=ordem_compra,
+    )
+    totais = erp.totais_ordens_compra(**filtros)
+    linhas = erp.ordens_compra(**filtros, limite=_capar(limite), offset=max(0, offset))
+    return {
+        "totais": _serializar([totais])[0] if totais else {},
+        "total": len(linhas),
+        "offset": max(0, offset),
+        "ordens": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def compras_prazo_pagamento(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: Literal["fornecedor", "subgrupo", "grupo", "filial", "mes"] = "fornecedor",
+    filial: Optional[str] = None,
+    fornecedor: Optional[str] = None,
+    subgrupo: Optional[str] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Prazo de pagamento a fornecedores EXTERNOS (notas de entrada × vencimentos), agregado.
+
+    Use para "qual o prazo médio que o fornecedor X nos dá", "prazo por
+    filial/mês". Período (datas ISO) sobre a ENTRADA da nota; empresas 60 e
+    63, desde 2024; só fornecedores de fora do grupo. Devolve por grupo:
+    `notas`, `parcelas`, `parcelas_por_nota`, `prazo_medio_dias` (da entrada
+    ao vencimento), `prazo_medio_emissao_dias` (da emissão ao vencimento),
+    prazo mínimo/máximo e `parcelas_vencto_antes_entrada` (prazo negativo).
+    O prazo médio é média SIMPLES por parcela, NÃO ponderada por valor (a
+    base não tem o valor das parcelas) — diga isso se perguntarem prazo
+    médio ponderado. Filtros: `filial` (sk_filial), `fornecedor` e
+    `subgrupo` por trecho do nome.
+    """
+    linhas = erp.compras_prazo_pagamento(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        agrupar_por=agrupar_por,
+        filial=filial,
+        fornecedor=fornecedor,
+        subgrupo=subgrupo,
+        limite=_capar(limite),
+    )
+    return {"total": len(linhas), "agrupado_por": agrupar_por, "resumo": _serializar(linhas)}
+
+
+# --- Despesas da indústria (custo fixo, COM a folha desde 11/12/2026) -------
+def _aviso_meses_abertos(data_fim: date) -> Optional[str]:
+    """Aviso quando o período alcança o mês corrente ou o anterior.
+
+    Esses meses ainda recebem lançamentos (o job noturno regrava os 3 mais
+    recentes): o realizado parece abaixo da meta só por estar incompleto.
+    """
+    inicio_mes = date.today().replace(day=1)
+    mes_anterior = (inicio_mes - timedelta(days=1)).replace(day=1)
+    if data_fim < mes_anterior:
+        return None
+    return (
+        f"O período inclui meses ainda abertos (desde {mes_anterior:%m/%Y}): o "
+        "realizado deles está INCOMPLETO. Não leia como economia frente à meta."
+    )
+
+
+GrupoDespesas = Literal[
+    "area", "filial", "filial_gerencial", "divisao", "departamento",
+    "secao", "pacote", "subpacote", "conta", "fornecedor", "mes", "ano",
+]
+
+# Detalhe compacto dos lançamentos (padrão de despesas_lancamentos). A meta e
+# a moeda original só entram quando têm conteúdo (ver despesas_lancamentos).
+_COLUNAS_LANCAMENTOS = [
+    "dat_lancamento", "filial", "area", "departamento", "secao", "pacote",
+    "subpacote", "conta", "nro_nota", "fornecedor", "vlr_realizado",
+]
+_COLUNAS_MOEDA = ["moeda_original", "vlr_realizado_original", "cotacao_brl"]
+
+
+@mcp.tool()
+@auditar
+def despesas_resumo(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: Union[GrupoDespesas, list[GrupoDespesas]] = "area",
+    filial: Optional[str] = None,
+    area: Optional[str] = None,
+    divisao: Optional[str] = None,
+    departamento: Optional[str] = None,
+    pacote: Optional[str] = None,
+    conta: Optional[str] = None,
+    fornecedor: Optional[str] = None,
+    excluir_pessoal: bool = False,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """Despesas da indústria (CUSTO FIXO, com a folha de pagamento): realizado × meta por grupo.
+
+    É o OMA (matriz de orçamento × realizado, view VW_QV_OMA_MATRIZ_MENSAL
+    do ERP) — SÓ o título 600, CUSTO FIXO; os demais títulos do OMA não
+    estão na base.
+    Use para "quanto gastamos", "estouramos o orçamento?", "como está o OMA",
+    "maiores contas de despesa", "despesas/custo de pessoal", "quanto custa a
+    folha". Grupo todo, desde 2023 (o filtro BAG não se aplica). Período
+    (datas ISO) em MESES: o dia é ignorado. INCLUI a folha: o pacote PESSOAL
+    (salários, encargos/INSS, FGTS, férias, 13º, horas extras, rescisões,
+    pró-labore, autônomos — cerca de metade do custo fixo). Para o custo de
+    pessoal use pacote='PESSOAL' (subpacotes CUSTO PESSOAL DIRETO,
+    ADMINISTRATIVO, INDIRETO, COMERCIAL); para o custo fixo SEM pessoal,
+    `excluir_pessoal=True`. Na folha o favorecido não é mostrado (cai no
+    grupo nulo de 'fornecedor') e o filtro `fornecedor` não a alcança.
+    `agrupar_por`: area (INDUSTRIA, MANUTENCAO, CORTE, RH, COMERCIAL,
+    LOGISTICA, DIRETORIA, FAZENDA, LATICINIO...), filial, filial_gerencial
+    (a filial como o Qlik agrupa, com o CORPORATIVO), divisao
+    (AMBBAG/TEXTIL/PECUARIA), departamento, secao, pacote (TERCEIRIZAÇÃO,
+    BENEFICIOS, APOIO, UTILIDADES, MANUTENCAO...), subpacote, conta,
+    fornecedor, mes ou ano. Filtros: `filial` (sk_filial: '60_1' CAFELANDIA,
+    '60_2' CLI, '60_3' CLI/corporativo, '61_1' STE, '62_1' PROSPER, '63_1'
+    PROPACK, '69_1' GW, '71_1' PROPACK PARAGUAI), `area` (nome exato) e, por
+    trecho do nome, `divisao`, `departamento`, `pacote` (ou subpacote),
+    `conta`, `fornecedor`.
+    Devolve: `realizado`, `meta`, `variacao` (= realizado − meta; POSITIVA =
+    gastou ACIMA da meta), `pct_realizado_meta` (FRAÇÃO, 1.05 = 105% da
+    meta), `lancamentos`. Estornos (negativos) já estão líquidos. A meta não
+    tem fornecedor: filtrando ou agrupando por fornecedor, a meta some (fica
+    no grupo nulo). Valores da PROPACK PARAGUAI já convertidos para real.
+    ABERTURA EM NÍVEIS (detalhe sem ir lançamento a lançamento):
+    `agrupar_por` aceita uma LISTA de 2 ou 3 níveis, ex. ['fornecedor',
+    'conta'], ['conta', 'fornecedor', 'mes'], ['secao', 'conta']. A resposta
+    vira TABELA: `colunas` (os níveis, depois os valores) + `resumo` (uma
+    lista por combinação, na ordem de `colunas`), em ordem de relatório —
+    em cada nível o maior realizado primeiro, mês/ano em ordem cronológica.
+    `grupos_no_filtro` = combinações existentes; se for maior que `total`, a
+    tabela foi cortada: aumente `limite` (até 500) ou filtre. Prefira isto a
+    paginar despesas_lancamentos quando pedirem "detalhado/aberto por X e Y".
+    """
+    filtros = dict(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        filial=filial,
+        area=area,
+        divisao=divisao,
+        departamento=departamento,
+        pacote=pacote,
+        conta=conta,
+        fornecedor=fornecedor,
+        limite=_capar(limite),
+        excluir_pessoal=excluir_pessoal,
+    )
+    agrupar_por = _niveis(agrupar_por)
+    if isinstance(agrupar_por, list):
+        linhas, grupos = erp.despesas_resumo_niveis(agrupar_por=agrupar_por, **filtros)
+        tabela = _resposta_niveis(linhas, agrupar_por, grupos)
+    else:
+        linhas = erp.despesas_resumo(agrupar_por=agrupar_por, **filtros)
+        tabela = {
+            "total": len(linhas),
+            "agrupado_por": agrupar_por,
+            "resumo": _serializar(linhas),
+        }
+    resposta: dict = {
+        "aviso": erp.AVISO_SEM_PESSOAL if excluir_pessoal else erp.AVISO_PESSOAL,
+    }
+    aviso_periodo = _aviso_meses_abertos(data_fim)
+    if aviso_periodo:
+        resposta["aviso_periodo"] = aviso_periodo
+    resposta.update(tabela)
+    return resposta
+
+
+@mcp.tool()
+@auditar
+def despesas_lancamentos(
+    data_inicio: date,
+    data_fim: date,
+    filial: Optional[str] = None,
+    area: Optional[str] = None,
+    divisao: Optional[str] = None,
+    departamento: Optional[str] = None,
+    pacote: Optional[str] = None,
+    conta: Optional[str] = None,
+    fornecedor: Optional[str] = None,
+    incluir_meta: bool = False,
+    ordenar_por: Literal["data", "valor"] = "data",
+    excluir_pessoal: bool = False,
+    completo: bool = False,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """Despesas da indústria LANÇAMENTO A LANÇAMENTO (nota, fornecedor, conta, valor), com a folha.
+
+    Os lançamentos do OMA (view VW_QV_OMA_MATRIZ_MENSAL do ERP), só o
+    título 600, CUSTO FIXO; os demais títulos do OMA não estão na base.
+    Use para "quais foram os maiores gastos de manutenção em outubro", "o que
+    pagamos ao fornecedor X". Para uma tabela "aberta" (fornecedor × conta ×
+    mês) sem ir lançamento a lançamento, use despesas_resumo com
+    `agrupar_por` em lista. Período (datas ISO) em MESES. Filtros iguais aos
+    de despesas_resumo. `ordenar_por`: 'data' (mais recentes) ou 'valor'
+    (maiores realizados primeiro). Por padrão só lançamentos de realizado;
+    `incluir_meta=True` traz também as linhas de meta (sem nota nem
+    fornecedor) e a coluna `vlr_meta`.
+    RESPOSTA EM TABELA: `colunas` (nomes) + `lancamentos` (uma lista por
+    lançamento, na ordem de `colunas`). `totais` soma TODO o filtro, não só
+    a página (realizado, meta, variacao, lancamentos): use-o para valores e
+    contagens em vez de paginar tudo. Paginação: `linhas_no_filtro` e
+    `proximo_offset` (nulo = acabou). Inclui a folha (pacote PESSOAL), mas
+    nela `nro_nota` e `fornecedor` vêm nulos (privacidade: há nomes de
+    pessoas físicas); `excluir_pessoal=True` tira a folha.
+    `vlr_realizado` em R$; valores negativos são estornos. Na PROPACK
+    PARAGUAI o valor é convertido do guarani: quando a página tem lançamento
+    em outra moeda, entram as colunas `moeda_original`,
+    `vlr_realizado_original` e `cotacao_brl`. `completo=True` traz também
+    filial gerencial, divisão, código da conta e do fornecedor — use só para
+    poucos lançamentos.
+    """
+    filtros = dict(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        filial=filial,
+        area=area,
+        divisao=divisao,
+        departamento=departamento,
+        pacote=pacote,
+        conta=conta,
+        fornecedor=fornecedor,
+        excluir_pessoal=excluir_pessoal,
+    )
+    offset = max(0, offset)
+    totais = erp.totais_lancamentos(**filtros)
+    linhas = erp.despesas_lancamentos(
+        **filtros,
+        incluir_meta=incluir_meta,
+        ordenar_por=ordenar_por,
+        limite=_capar(limite),
+        offset=offset,
+    )
+    if completo:
+        colunas = list(linhas[0]) if linhas else list(_COLUNAS_LANCAMENTOS)
+    else:
+        colunas = list(_COLUNAS_LANCAMENTOS)
+        if incluir_meta:
+            colunas.append("vlr_meta")
+        if any(linha["moeda_original"] not in (None, "BRL") for linha in linhas):
+            colunas.extend(_COLUNAS_MOEDA)
+        for linha in linhas:
+            linha["filial"] = f"{linha['sk_filial']} {linha['nome_filial'] or ''}".strip()
+    # Com a meta, o detalhe pagina todas as linhas; sem ela, só as de realizado.
+    todas = int(totais.pop("linhas", 0) or 0)
+    no_filtro = todas if incluir_meta else int(totais.get("lancamentos") or 0)
+    return {
+        "aviso": erp.AVISO_SEM_PESSOAL if excluir_pessoal else erp.AVISO_PESSOAL,
+        "totais": _celulas(totais),
+        "linhas_no_filtro": no_filtro,
+        "offset": offset,
+        "total": len(linhas),
+        "proximo_offset": _proximo_offset(offset, len(linhas), no_filtro),
+        "colunas": colunas,
+        "lancamentos": _tabela(linhas, colunas),
+    }
+
+
+# --- Quadro de pessoal (agregado; exposto a pedido da diretoria, 11/12/2026) --
+@mcp.tool()
+@auditar
+def quadro_pessoal(
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    agrupar_por: Literal["total", "filial"] = "total",
+    filial: Optional[str] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """RH — QUADRO DE PESSOAL por mês: funcionários/colaboradores, headcount, admissões, saídas e massa salarial.
+
+    É a fonte de RH do AMBI (cadastro de funcionários do ERP, agregado).
+    Use para "quantos funcionários/colaboradores temos (por filial ou
+    unidade)", "headcount da CLI", "efetivo", "quantos entraram e saíram",
+    "contratações e desligamentos", "evolução do quadro", "massa salarial",
+    "salário médio". Grupo todo (o filtro BAG não se aplica), desde 12/2025 (só há 13
+    meses). Período (datas ISO) em MESES; sem período, devolve tudo. Uma
+    linha por MÊS × grupo, em ordem cronológica; com `limite` menor que o
+    total, ficam os meses mais recentes. `agrupar_por`: 'total' (o grupo
+    inteiro) ou 'filial'. `filial` (sk_filial): '60_1' CAFELANDIA, '60_2'
+    CLI, '60_3' CLI/corporativo, '61_1' STE, '62_1' PROSPER, '63_1' PROPACK,
+    '66_1' RC GENETICA (GW e PROPACK PARAGUAI não têm cadastro aqui).
+    Colunas: `funcionarios` (no cadastro do mês, não afastados),
+    `headcount` (desses, sem rescisão até o mês — use este como "quadro"),
+    `admissoes`, `saidas` (estava no mês anterior e não está neste:
+    rescisão ou afastamento; nula no 1º mês da série), `massa_salarial` e
+    `salario_medio` (= massa ÷ funcionarios). A massa é o SALÁRIO-BASE
+    cadastrado — sem encargos, horas extras, benefícios, férias e 13º: NÃO
+    é o custo da folha (este está em despesas_resumo, pacote='PESSOAL'). Headcount é foto do
+    mês: nunca some meses (para um período, cite o último mês ou a média).
+    Massa e salário médio vêm nulos em grupos com menos de 5 funcionários
+    (privacidade). Não há dado individual (nome, cargo, salário de alguém).
+    """
+    linhas = erp.quadro_pessoal(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        agrupar_por=agrupar_por,
+        filial=filial,
+        limite=_capar(limite),
+    )
+    return {
+        "total": len(linhas),
+        "agrupado_por": agrupar_por,
+        "aviso": erp.AVISO_QUADRO,
+        "quadro": _serializar(linhas),
+    }
+
+
+# --- FITEC (fichas técnicas dos bags; só a parte técnica, sem custo) ---------
+@mcp.tool()
+@auditar
+def fitec_fichas(
+    num_fitec: Optional[str] = None,
+    produto: Optional[str] = None,
+    cliente: Optional[str] = None,
+    segmento: Optional[str] = None,
+    modelo: Optional[str] = None,
+    capacidade: Optional[str] = None,
+    sk_produto: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """FICHAS TÉCNICAS (FITEC) dos bags: especificação de cada produto, na revisão vigente.
+
+    Use para "qual a ficha do bag X", "especificação/medidas/capacidade do
+    produto", "quais bags fazemos para o cliente Y", "fichas do modelo
+    AMB-06". Fonte: as planilhas de ficha técnica da engenharia, atualizadas
+    a cada alteração salva (não é o ERP). Uma linha por ficha.
+    Filtros combináveis: `num_fitec` ('CFN-053' ou só '53'), `sk_produto`
+    (produto do ERP, via buscar_produto), e por trecho: `produto` (descrição
+    da ficha ou do ERP), `cliente` (nome como escrito na planilha — NÃO é o
+    sk_cliente do ERP), `segmento` (SEMENTES, FERTILIZANTES, INDÚSTRIA,
+    AÇÚCAR...), `modelo` ('AMB-06' = válvula de enchimento e de descarga,
+    'AMB-04', 'AMB-02'...), `capacidade` ('1.000 kg').
+    Por ficha: revisão vigente e data, cliente, produto, `sk_produto` e
+    `produto_erp` (nulos em ~9% das fichas, sem produto no ERP), modelo,
+    medidas (L×C×A em cm), capacidade, fator de segurança (5:1 One Way...),
+    cor, `peso_bag_vazio_kg` (soma dos componentes) e `peso_total_pc_kg`
+    (com a embalagem rateada por peça), nº de componentes e de revisões.
+    Com o `sk_produto`, cruze com pedidos_periodo/faturamento_detalhe para
+    saber quem compra e quanto. Sem custo (o custo da ficha ainda não está
+    disponível). `totais` conta o filtro inteiro, não só a página.
+    """
+    filtros = dict(
+        num_fitec=num_fitec,
+        produto=produto,
+        cliente=cliente,
+        segmento=segmento,
+        modelo=modelo,
+        capacidade=capacidade,
+        sk_produto=sk_produto,
+    )
+    totais = erp.totais_fichas(**filtros)
+    linhas = erp.fitec_fichas(**filtros, limite=_capar(limite), offset=max(0, offset))
+    return {
+        "totais": _serializar([totais])[0] if totais else {},
+        "total": len(linhas),
+        "offset": max(0, offset),
+        "fichas": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def fitec_formulacao(
+    num_fitec: Optional[str] = None,
+    sk_produto: Optional[int] = None,
+    materia_prima: Optional[str] = None,
+    cod_mp: Optional[int] = None,
+    componente: Optional[str] = None,
+    cliente: Optional[str] = None,
+    incluir_embalagem: bool = True,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """FORMULAÇÃO dos bags (lista de materiais da ficha técnica), componente a componente.
+
+    Dois usos: (1) de que é feito um bag — passe `num_fitec` ('CFN-053' ou
+    '53') ou `sk_produto`; (2) busca inversa, "quais bags usam o tecido /
+    a alça / o liner X" — passe `materia_prima` (trecho da descrição, ex.
+    'TC TB 360', 'ALCA 1.50', 'LINER') ou `cod_mp`. Exige ao menos um
+    desses filtros ou `cliente`. `componente` filtra por trecho (CORPO,
+    FUNDO, ALÇA, SAIA, VÁLVULA, CADARÇO, REFORÇO, TRAVA, LINER...).
+    Por componente: matéria-prima (`cod_mp`, descrição, grupo e unidade),
+    `quantidade` (peças por bag), `largura_m`/`altura_m` (corte, em
+    metros), `gramatura` em kg/m² (0.180 = 180 g/m²) e `peso_kg` por bag
+    (= quantidade × largura × altura × gramatura). LINHA, IMPRESSÃO e
+    INFORMATIVO são estimativas padrão da planilha. A EMBALAGEM
+    (`is_embalagem`=1) é o fardo/pallet rateado por peça —
+    `incluir_embalagem=False` a tira. Sem custo. `totais` conta o filtro
+    inteiro (componentes, fichas e matérias-primas distintas).
+    """
+    filtros = dict(
+        num_fitec=num_fitec,
+        sk_produto=sk_produto,
+        materia_prima=materia_prima,
+        cod_mp=cod_mp,
+        componente=componente,
+        cliente=cliente,
+        incluir_embalagem=incluir_embalagem,
+    )
+    totais = erp.totais_formulacao(**filtros)
+    linhas = erp.fitec_formulacao(**filtros, limite=_capar(limite), offset=max(0, offset))
+    return {
+        "totais": _serializar([totais])[0] if totais else {},
+        "total": len(linhas),
+        "offset": max(0, offset),
+        "componentes": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def fitec_revisoes(
+    num_fitec: Optional[str] = None,
+    cliente: Optional[str] = None,
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    texto: Optional[str] = None,
+    solicitante: Optional[str] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """HISTÓRICO DE REVISÕES das fichas técnicas: o que mudou, quando e a pedido de quem.
+
+    Use para "o que mudou na ficha CFN-053", "quais fichas foram revisadas
+    em novembro", "revisões que mexeram na válvula". Com `num_fitec`
+    ('CFN-053' ou '53'): da mais recente para a mais antiga. Sem ele: mais
+    recentes primeiro. `texto` busca por trecho na descrição da revisão;
+    `cliente` e `solicitante` por trecho do nome. Período (datas ISO,
+    opcional) sobre a data da revisão. A planilha é preenchida à mão: data,
+    número da revisão e solicitante vêm VAZIOS em cerca de 1/3 das revisões
+    — o filtro de período deixa essas de fora; diga isso ao contar revisões
+    num período. O histórico também pode estar INCOMPLETO (ex.: ficha na
+    REV17 com só 2 revisões registradas): não deduza o número de revisões
+    pela contagem. A revisão vigente de cada ficha está em fitec_fichas.
+    """
+    linhas = erp.fitec_revisoes(
+        num_fitec=num_fitec,
+        cliente=cliente,
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        texto=texto,
+        solicitante=solicitante,
+        limite=_capar(limite),
+        offset=max(0, offset),
+    )
+    return {"total": len(linhas), "offset": max(0, offset), "revisoes": _serializar(linhas)}
+
+
+# --- Ordens de produção das fábricas de bag (origem + derivadas) -------------
+# Mesma fato_ordens_producao das propack_*, com o escopo oposto: tudo MENOS a
+# 63_1 (nunca se sobrepõem). O GRUPO_NEGOCIO não se aplica: as derivadas
+# (componentes INT) são OUTROS no cadastro e sumiriam. Ver erp/producao.py.
+_AVISO_STATUS_OP = (
+    "Status 'ativa' é o do ERP, não confirmação de que está em produção: muitas "
+    "OPs nunca são encerradas (a maioria das ativas da CLI e da STE tem mais de "
+    "90 dias) e a derivada tem status próprio, independente da origem."
+)
+
+
+@mcp.tool()
+@auditar
+def producao_ordens(
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    tipo: Optional[Literal["origem", "derivada"]] = None,
+    filial: Optional[str] = None,
+    situacao: Optional[Literal["ativas", "encerradas"]] = None,
+    negocio: Optional[Literal["BAG", "LINER", "SACARIA", "TEXTIL", "OUTROS"]] = None,
+    sk_produto: Optional[int] = None,
+    material: Optional[str] = None,
+    num_fitec: Optional[str] = None,
+    linha: Optional[str] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """ORDENS DE PRODUÇÃO (OPs) das fábricas de bag, uma a uma, da data programada mais recente.
+
+    Use para "OPs abertas na Cafelândia", "OPs do bag CFN-662", "o que foi
+    programado ontem", "OPs de corte de alça". Fábricas: 60_1 CAFELANDIA,
+    60_2 CLI, 69_1 GW, 61_1 STE (a PROPACK 63_1 está em
+    propack_ordens_producao — nunca some as duas). Dado quase em tempo real,
+    histórico desde 01/01/2025. Período (datas ISO) sobre a data PROGRAMADA.
+    `tipo`: 'origem' = OP do produto final (o bag, liner, saco) ou
+    'derivada' = OP de um componente cortado/impresso para a origem (INT
+    CORPO, INT ALCA, INT CADARCO, INT VALVULA, INT IMPRESSAO...); sem filtro
+    traz as duas. Filtros: `filial` (sk_filial), `situacao` (ativas = A/P,
+    encerradas = C/F), `linha` do produto (exata: 'CFN-' = bag de linha,
+    'AM-' = amostra, 'GW-', 'LINE' = liner, 'SC-' = sacaria, 'INT' =
+    componente) — para BAGS use tipo='origem' + linha='CFN-' (negocio BAG
+    inclui amostras e componentes avulsos), `negocio` do produto
+    (BAG/LINER/SACARIA/TEXTIL/OUTROS; as derivadas são quase todas OUTROS),
+    `sk_produto` (buscar_produto), `material` (trecho da descrição) e
+    `num_fitec` (ficha técnica do bag, 'CFN-662' ou '662').
+    Por OP: `tipo`, `op_pai` (origem da derivada), filial, data programada,
+    status, material, linha, negocio, `num_fitec` (nos bags),
+    `qtd_produzir` (quantidade PROGRAMADA, sem unidade: na origem são peças
+    do produto; na derivada, peças do COMPONENTE — 4.000 bags = 16.000
+    alças) e `derivadas` (nº de OPs filhas diretas). Para ver a árvore
+    completa de uma OP use producao_familia. `offset` pagina.
+    """
+    linhas = erp.producao_ordens(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        filial=filial,
+        tipo=tipo,
+        situacao=situacao,
+        negocio=negocio,
+        sk_produto=sk_produto,
+        material=material,
+        num_fitec=num_fitec,
+        linha=linha,
+        limite=_capar(limite),
+        offset=max(0, offset),
+    )
+    resposta: dict = {"total": len(linhas), "offset": max(0, offset)}
+    if situacao == "ativas":
+        resposta["aviso"] = _AVISO_STATUS_OP
+    resposta["ordens"] = _serializar(linhas)
+    return resposta
+
+
+@mcp.tool()
+@auditar
+def producao_resumo(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: Literal[
+        "filial", "material", "componente", "linha", "negocio", "status", "tipo", "mes",
+    ] = "filial",
+    tipo: Optional[Literal["origem", "derivada"]] = "origem",
+    filial: Optional[str] = None,
+    situacao: Optional[Literal["ativas", "encerradas"]] = None,
+    negocio: Optional[Literal["BAG", "LINER", "SACARIA", "TEXTIL", "OUTROS"]] = None,
+    sk_produto: Optional[int] = None,
+    material: Optional[str] = None,
+    num_fitec: Optional[str] = None,
+    linha: Optional[str] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """ORDENS DE PRODUÇÃO das fábricas de bag agregadas num período (data programada, ISO).
+
+    Use para "quantos bags foram programados em novembro por fábrica",
+    "quantas OPs abertas por filial", "OPs de corte por componente". Padrão
+    `tipo='origem'` (uma OP por produto final). `tipo='derivada'` agrega os
+    componentes; tipo=None mistura os dois e a quantidade NÃO pode ser
+    somada (o mesmo bag contaria duas vezes) — cite só contagens.
+    `agrupar_por`: filial, material, componente (INT CORPO, INT ALCA, INT
+    CADARCO... — use com tipo='derivada'), linha, negocio, status, tipo ou
+    mes. Filtros como em producao_ordens. Por grupo: `qtd_ops`, `ativas`,
+    `encerradas`, `qtd_programada` (Σ quantidade PROGRAMADA, sem unidade),
+    `materiais_distintos`, 1ª/última data. Para "quantos BAGS": tipo='origem'
+    + linha='CFN-' (em peças de bag; negocio='BAG' sozinho inclui amostras
+    AM-, GW- e componentes INT avulsos). Fora disso, com
+    `materiais_distintos` > 1 a soma mistura unidades — cite contagem de
+    OPs. Sem a PROPACK (propack_resumo_producao).
+    """
+    linhas = erp.producao_resumo(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        agrupar_por=agrupar_por,
+        tipo=tipo,
+        filial=filial,
+        situacao=situacao,
+        negocio=negocio,
+        sk_produto=sk_produto,
+        material=material,
+        num_fitec=num_fitec,
+        linha=linha,
+        limite=_capar(limite),
+    )
+    return {
+        "total": len(linhas),
+        "agrupado_por": agrupar_por,
+        "tipo": tipo,
+        "aviso": _AVISO_STATUS_OP,
+        "resumo": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def producao_familia(num_op: int) -> dict:
+    """FAMÍLIA de uma OP: a origem e TODAS as derivadas (componentes), em árvore.
+
+    Use para "quais OPs derivam da OP 69566", "de qual OP saiu a OP 69577",
+    "o que está sendo cortado para esse bag". Aceita qualquer OP da família
+    (origem ou derivada de qualquer nível): sobe até a origem e desce por
+    todas as derivadas. Inclui OPs de outras filiais da mesma família
+    (componentes de bag da GW são cortados na Cafelândia; pode aparecer a
+    63_1). Por OP: `nivel` (0 = raiz; até 3 — a INT IMPRESSAO gera o corte
+    do corpo/lateral), `op_pai`, filial, status, material, `qtd_produzir`
+    e `pecas_por_unidade_raiz` (qtd da OP ÷ qtd da raiz: 4.0 = 4 alças por
+    bag). O mesmo componente pode ter várias derivadas (reprogramação ou
+    complemento de corte, com quantidades parciais) — some as do mesmo
+    material antes de falar em peças por bag. Se a raiz for uma derivada
+    (`raiz_completa`=false), o pai dela não está na base.
+    """
+    linhas = erp.producao_familia(num_op=num_op, limite=LIMITE_MAX)
+    if not linhas:
+        return {"num_op": num_op, "encontrada": False, "total": 0, "ordens": []}
+    raiz = linhas[0]
+    return {
+        "num_op": num_op,
+        "encontrada": True,
+        "raiz": raiz["num_op"],
+        "raiz_completa": raiz["tipo"] == "origem",
+        "total": len(linhas),
+        "derivadas": len(linhas) - 1,
+        "aviso": _AVISO_STATUS_OP,
+        "ordens": _serializar(linhas),
+    }
 
 
 # --- App / inicialização -----------------------------------------------------

@@ -63,6 +63,12 @@ Pegadinha da PROPACK: o ETL tira do fato_faturamento os clientes do grupo
 o fato_pedidos só exclui 6 e 377 — então o fornecimento à AMBBAG (sk 1280, a
 maior parte do valor da PROPACK) está nos pedidos e NÃO está no faturamento.
 
+Faturamento INTERNO (desde 04/12/2026, ETL de7050f): as vendas a esses
+clientes do grupo estão em fato_faturamento_interno, com as mesmas colunas da
+fato_faturamento. As consultas de faturamento aceitam `clientes`
+('terceiros'|'grupo'|'todos'; padrão 'terceiros' = comportamento original).
+Ver _fonte_faturamento e _margem_faturamento.
+
 Estas são as consultas-BASE (genéricas, com filtros opcionais). As tools
 especializadas do MCP (cotacoes_abertas, pedidos_periodo, resumo_faturamento)
 serão construídas sobre estas em etapa seguinte.
@@ -71,6 +77,7 @@ serão construídas sobre estas em etapa seguinte.
 import calendar
 import logging
 import os
+import re
 from datetime import date
 from typing import Any, Optional
 
@@ -88,6 +95,35 @@ LIMITE_PADRAO = 200
 FILIAL_PROPACK = "63_1"
 
 JOIN_PRODUTO = "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"
+
+# Nome da filial nas fatos sem escopo de negócio (compras, despesas). Atenção:
+# a chave da dimensão é sk_filial_id, não sk_filial.
+JOIN_FILIAL = "LEFT JOIN dim_filial df ON df.sk_filial_id = f.sk_filial"
+
+# sk_filial = COD_EMPRESA + '_' + COD_FILIAL (ex.: '63_1').
+_RE_SK_FILIAL = re.compile(r"^\d{1,3}_\d{1,3}$")
+
+
+def _validar_filial(filial: str) -> str:
+    """Valida o formato de um sk_filial vindo do modelo ('63_1').
+
+    Usado como FILTRO nas fatos de compras e despesas, que não têm escopo
+    GRUPO_NEGOCIO a proteger — diferente do `filial` de _aplicar_escopo, que é
+    constante do servidor. O valor entra parametrizado; a validação só devolve
+    um erro legível ao modelo em vez de uma consulta vazia.
+    """
+    valor = str(filial).strip()
+    if not _RE_SK_FILIAL.match(valor):
+        raise ValueError(
+            f"filial inválida: {filial!r}. Use o sk_filial 'EMPRESA_FILIAL', "
+            "ex.: '60_1' (CAFELANDIA), '60_2' (CLI), '63_1' (PROPACK), '69_1' (GW)."
+        )
+    return valor
+
+
+def _like(termo: str) -> str:
+    """Envolve o termo em % para busca parcial (a collation ignora caixa e acento)."""
+    return f"%{termo}%"
 
 
 def _aplicar_escopo(
@@ -127,6 +163,59 @@ def _margem(coluna: str, filial: Optional[str]) -> str:
     """
     if filial is None:
         return f"f.{coluna}"
+    return f"CASE WHEN f.vlr_total_cpv IS NOT NULL THEN f.{coluna} END"
+
+
+# --- Faturamento: clientes terceiros x empresas do grupo ----------------------
+# Desde 04/12/2026 (ETL de7050f) as vendas às empresas do grupo (clientes 6,
+# 377, 1280, 8, 7, 2886) estão em fato_faturamento_interno, com as MESMAS
+# colunas, na mesma ordem, da fato_faturamento — que exclui esses clientes. Os
+# dois conjuntos de clientes são disjuntos: somar não duplica nota. O smoke
+# test guarda as duas premissas (o UNION com * depende da primeira).
+# Paridade com o Qlik: ele soma ao faturamento de terceiros só o interno da
+# PROPACK (63_1), não o das demais filiais.
+_FONTES_FATURAMENTO: dict[str, str] = {
+    "terceiros": "fato_faturamento",
+    "grupo": "fato_faturamento_interno",
+    "todos": (
+        "(SELECT t.*, 'terceiros' AS tipo_cliente FROM fato_faturamento t "
+        "UNION ALL "
+        "SELECT i.*, 'grupo' AS tipo_cliente FROM fato_faturamento_interno i)"
+    ),
+}
+
+
+def _fonte_faturamento(clientes: str) -> tuple[str, str]:
+    """Valida `clientes` e devolve (fonte do FROM, expressão do tipo_cliente).
+
+    'terceiros' = fato_faturamento (o original); 'grupo' =
+    fato_faturamento_interno; 'todos' = UNION ALL das duas, com a coluna
+    tipo_cliente marcando a origem de cada linha. Só a CHAVE vem do chamador:
+    a fonte e o literal do tipo saem do whitelist, nunca do input.
+    """
+    if clientes not in _FONTES_FATURAMENTO:
+        raise ValueError(
+            f"clientes inválido: {clientes!r}. Opções: {sorted(_FONTES_FATURAMENTO)}"
+        )
+    tipo = "f.tipo_cliente" if clientes == "todos" else f"'{clientes}'"
+    return _FONTES_FATURAMENTO[clientes], tipo
+
+
+def _margem_faturamento(coluna: str, filial: Optional[str], clientes: str) -> str:
+    """Expressão de margem do faturamento: a regra de _margem + o interno.
+
+    No faturamento interno quase nenhuma nota tem CPV e o ERP grava margem =
+    preço (~80% na PROPACK, 5.887 de 5.909 notas com margem em 04/12/2026).
+    Por isso as linhas INTERNAS só têm margem onde há CPV, em qualquer escopo.
+    As de terceiros seguem _margem (coluna crua sem filial; CPV com filial).
+    """
+    if clientes == "terceiros":
+        return _margem(coluna, filial)
+    if clientes == "todos" and filial is None:
+        return (
+            "CASE WHEN f.vlr_total_cpv IS NOT NULL "
+            f"OR f.tipo_cliente = 'terceiros' THEN f.{coluna} END"
+        )
     return f"CASE WHEN f.vlr_total_cpv IS NOT NULL THEN f.{coluna} END"
 
 
@@ -369,6 +458,7 @@ def listar_faturamento(
     limite: int = LIMITE_PADRAO,
     offset: int = 0,
     filial: Optional[str] = None,
+    clientes: str = "terceiros",
 ) -> list[dict]:
     """Consulta base de faturamento (fato_faturamento) com dimensões resolvidas.
 
@@ -376,8 +466,11 @@ def listar_faturamento(
     filtra pelo segmento DO PRODUTO (dim_produtos.segmento); `sk_pedido` traz
     as notas de um pedido (sk_pedido_origem, indexado); `offset` pagina.
     Resolva nomes em sk_* antes com buscar_*_por_nome. `filial` troca o
-    escopo GRUPO_NEGOCIO pela filial (ver _aplicar_escopo).
+    escopo GRUPO_NEGOCIO pela filial (ver _aplicar_escopo). `clientes`:
+    'terceiros' (padrão), 'grupo' (faturamento interno) ou 'todos' — ver
+    _fonte_faturamento; cada nota traz `tipo_cliente`.
     """
+    fonte, tipo_cliente = _fonte_faturamento(clientes)
     clausulas: list[str] = []
     params: list[Any] = []
 
@@ -408,6 +501,8 @@ def listar_faturamento(
             f.numero_nota,
             f.serie_nota,
             f.data_faturamento,
+            f.sk_filial,
+            {tipo_cliente}         AS tipo_cliente,
             f.sk_pedido_origem,
             c.nome_cliente,
             v.nome_vendedor,
@@ -426,14 +521,15 @@ def listar_faturamento(
             f.vlr_frete,
             f.percentual_comissao,
             f.vlr_total_cpv,
-            {_margem("vlr_total_margem", filial)} AS vlr_total_margem,
-            {_margem("vlr_total_margem_liquida", filial)} AS vlr_total_margem_liquida,
+            {_margem_faturamento("vlr_total_margem", filial, clientes)} AS vlr_total_margem,
+            {_margem_faturamento("vlr_total_margem_liquida", filial, clientes)}
+                AS vlr_total_margem_liquida,
             f.custo_operacional,
             f.vlr_comissao_unit,
             f.tipo_operacao,
             f.cidade,
             f.uf
-        FROM fato_faturamento f
+        FROM {fonte} f
         LEFT JOIN dim_clientes   c ON c.sk_cliente  = f.sk_cliente
         LEFT JOIN dim_vendedores v ON v.sk_vendedor = f.sk_vendedor
         LEFT JOIN dim_produtos   p ON p.sk_produto  = f.sk_produto
@@ -648,10 +744,14 @@ def resumo_faturamento(
     segmento: Optional[str] = None,
     limite: int = LIMITE_PADRAO,
     filial: Optional[str] = None,
+    clientes: str = "terceiros",
 ) -> list[dict]:
     """Faturamento agregado num período, somando quantidade e vlr_faturado.
 
-    `agrupar_por`: 'vendedor'|'cliente'|'segmento'|'produto'|'linha'|'uf'|'mes'.
+    `agrupar_por`: 'vendedor'|'cliente'|'segmento'|'produto'|'linha'|'uf'|'mes'
+    |'tipo_cliente' (terceiros x grupo; só separa com clientes='todos').
+    `clientes`: 'terceiros' (padrão), 'grupo' ou 'todos' (_fonte_faturamento);
+    a margem das linhas internas só vale com CPV (_margem_faturamento).
     Devolve, por grupo, qtd de notas, **quantidade (volume)**, total faturado
     (bruto − IPI), total bruto, receita líquida, total de tributos e cada
     parcela (ICMS, ICMS-ST, IPI, PIS, COFINS) e frete, ordenado do maior total
@@ -666,12 +766,18 @@ def resumo_faturamento(
     via dim_produtos.grupo_negocio (a fato de faturamento não tem coluna
     `negocio` própria — ver nota do módulo), ou a `filial` quando informada.
     """
-    if agrupar_por not in _GRUPOS_FATURAMENTO:
+    fonte, tipo_cliente = _fonte_faturamento(clientes)
+    if agrupar_por == "tipo_cliente":
+        # A expressão depende da fonte (literal ou coluna do UNION), por isso
+        # fica fora do whitelist estático.
+        col_grupo, join_grupo = tipo_cliente, ""
+    elif agrupar_por in _GRUPOS_FATURAMENTO:
+        col_grupo, join_grupo = _GRUPOS_FATURAMENTO[agrupar_por]
+    else:
         raise ValueError(
             f"agrupar_por inválido: {agrupar_por!r}. "
-            f"Opções: {sorted(_GRUPOS_FATURAMENTO)}"
+            f"Opções: {sorted([*_GRUPOS_FATURAMENTO, 'tipo_cliente'])}"
         )
-    col_grupo, join_grupo = _GRUPOS_FATURAMENTO[agrupar_por]
 
     joins: list[str] = []
     if join_grupo:
@@ -700,8 +806,8 @@ def resumo_faturamento(
 
     params.append(limite)
     joins_sql = "\n        ".join(joins)
-    m = _margem("vlr_total_margem", filial)
-    ml = _margem("vlr_total_margem_liquida", filial)
+    m = _margem_faturamento("vlr_total_margem", filial, clientes)
+    ml = _margem_faturamento("vlr_total_margem_liquida", filial, clientes)
 
     sql = f"""
         SELECT
@@ -730,7 +836,7 @@ def resumo_faturamento(
                                     THEN f.vlr_faturado END), 0), 4) AS pct_margem_liquida,
             ROUND(COALESCE(SUM(CASE WHEN {m} IS NULL
                                     THEN f.vlr_faturado END), 0), 2) AS faturado_sem_margem
-        FROM fato_faturamento f
+        FROM {fonte} f
         {joins_sql}
         WHERE {' AND '.join(clausulas)}
         GROUP BY grupo
@@ -790,6 +896,7 @@ def faturamento_detalhe(
     limite: int = LIMITE_PADRAO,
     offset: int = 0,
     filial: Optional[str] = None,
+    clientes: str = "terceiros",
 ) -> list[dict]:
     """Faturamento NOTA A NOTA num período (data_faturamento).
 
@@ -798,7 +905,8 @@ def faturamento_detalhe(
     proporcional), não o agregado do resumo_faturamento. Filtros opcionais por
     cliente/vendedor/produto/`segmento` (de produto)/`sk_pedido` (notas de um
     pedido); `offset` pagina. Herda o escopo GRUPO_NEGOCIO
-    (dim_produtos.grupo_negocio), ou a `filial` quando informada.
+    (dim_produtos.grupo_negocio), ou a `filial` quando informada. `clientes`:
+    'terceiros' (padrão), 'grupo' ou 'todos'.
     """
     return listar_faturamento(
         data_inicio=data_inicio,
@@ -811,6 +919,7 @@ def faturamento_detalhe(
         limite=limite,
         offset=offset,
         filial=filial,
+        clientes=clientes,
     )
 
 
@@ -1350,6 +1459,14 @@ def carteira_clientes(
 #     resolvem os filtros por sk_*.
 #   - GRUPO_NEGOCIO NÃO se aplica: as views não têm coluna `negocio` nem
 #     produto. As funções abaixo deliberadamente ignoram essa env.
+#   - MOTIVO da ação (desde 03/11/2026: prospeccao, relacionamento, pos_venda,
+#     homologacao, envio_proposta, followup_proposta, fechamento,
+#     followup_entrega; nulo nas anteriores) só existe na TABELA crm_acoes —
+#     as views são de 24/08 e não o trazem. Vem por JOIN em crm_acoes.id ==
+#     acao_id (casa em 100% das ações; o smoke test confere).
+#   - O recorte 'sdr' segue o PERFIL ATUAL de quem registrou (autor_perfil =
+#     'sdr'). Em dez/2026 a Camila passou a perfil 'vendedor' (SDR como
+#     função extra) e as 420 ações dela saíram do recorte: 154 -> 84.
 # ---------------------------------------------------------------------------
 
 # Whitelist de views por escopo. São identificadores SQL (não parametrizáveis),
@@ -1401,8 +1518,12 @@ def _where_crm_acoes(
     uf: Optional[str],
     cidade: Optional[str],
     nota_minima: Optional[int],
+    motivo: Optional[str] = None,
 ) -> tuple[list[str], list[Any]]:
-    """Monta as cláusulas WHERE das views de ação do CRM (período por data_acao)."""
+    """Monta as cláusulas WHERE das views de ação do CRM (período por data_acao).
+
+    `motivo` filtra a tabela crm_acoes (alias `c`), que as consultas juntam.
+    """
     clausulas: list[str] = []
     params: list[Any] = []
 
@@ -1462,6 +1583,9 @@ def _where_crm_acoes(
     if nota_minima is not None:
         clausulas.append("a.nota_efetividade >= %s")
         params.append(int(nota_minima))
+    if motivo:
+        clausulas.append("c.motivo = %s")
+        params.append(motivo)
 
     # WHERE vazio quebraria a query; 1=1 mantém a montagem uniforme.
     return clausulas or ["1 = 1"], params
@@ -1487,6 +1611,7 @@ def crm_acoes(
     uf: Optional[str] = None,
     cidade: Optional[str] = None,
     nota_minima: Optional[int] = None,
+    motivo: Optional[str] = None,
     limite: int = LIMITE_PADRAO,
     offset: int = 0,
 ) -> list[dict]:
@@ -1496,15 +1621,16 @@ def crm_acoes(
     'vendedor' (com vendedor atribuído). Os dois recortes se sobrepõem — ver
     a nota da seção. Período por `data_acao`; sem período, inclui as ações
     AGENDADAS no futuro. `apenas_atrasadas` traz só pendências vencidas.
-    tipo_acao: ligacao|whatsapp|visita|proposta|followup|email|reuniao|outro.
-    status: REALIZADA|PENDENTE. `observacao` vem truncada.
+    tipo_acao: ligacao|whatsapp|visita|proposta|followup|email|reuniao|
+    reuniao_online|outro. status: REALIZADA|PENDENTE. `observacao` vem
+    truncada. `motivo` e `plano_id` vêm da tabela crm_acoes (ver a seção).
     """
     view = _view_crm_acoes(escopo)
     clausulas, params = _where_crm_acoes(
         data_inicio, data_fim, tipo_acao, status, apenas_atrasadas,
         cliente, sk_cliente, vendedor, sk_vendedor, autor, perfil_autor,
         origem_cliente, status_cliente, potencial, segmento, uf, cidade,
-        nota_minima,
+        nota_minima, motivo,
     )
     params.extend([limite, max(0, int(offset))])
 
@@ -1541,8 +1667,11 @@ def crm_acoes(
             a.autor_perfil,
             a.lancado_por_sdr,
             a.criado_em,
+            c.motivo,
+            a.plano_id,
             LEFT(a.observacao, {_MAX_OBSERVACAO_CRM}) AS observacao
         FROM {view} a
+        LEFT JOIN crm_acoes c ON c.id = a.acao_id
         WHERE {' AND '.join(clausulas)}
         ORDER BY a.data_acao DESC, a.acao_id DESC
         LIMIT %s OFFSET %s
@@ -1573,6 +1702,7 @@ _GRUPOS_CRM_ACOES: dict[str, str] = {
     "uf": "a.uf",
     "cidade": "a.cidade",
     "nota": "a.nota_efetividade_label",
+    "motivo": "c.motivo",
 }
 
 
@@ -1597,6 +1727,7 @@ def crm_resumo_acoes(
     uf: Optional[str] = None,
     cidade: Optional[str] = None,
     nota_minima: Optional[int] = None,
+    motivo: Optional[str] = None,
     limite: int = LIMITE_PADRAO,
 ) -> list[dict]:
     """Ações do CRM comercial agregadas: produtividade e quebra por status.
@@ -1618,7 +1749,7 @@ def crm_resumo_acoes(
         data_inicio, data_fim, tipo_acao, status, apenas_atrasadas,
         cliente, sk_cliente, vendedor, sk_vendedor, autor, perfil_autor,
         origem_cliente, status_cliente, potencial, segmento, uf, cidade,
-        nota_minima,
+        nota_minima, motivo,
     )
     ordem = "grupo ASC" if agrupar_por in _TEMPORAIS_CRM else "total DESC"
     params.append(limite)
@@ -1640,6 +1771,7 @@ def crm_resumo_acoes(
             MIN(a.data_acao)                                  AS primeira_acao,
             MAX(a.data_acao)                                  AS ultima_acao
         FROM {view} a
+        LEFT JOIN crm_acoes c ON c.id = a.acao_id
         WHERE {' AND '.join(clausulas)}
         GROUP BY grupo
         ORDER BY {ordem}

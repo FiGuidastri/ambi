@@ -5,10 +5,11 @@ Execute a partir da pasta mcp-server:
 """
 
 import logging
-from datetime import date
+from datetime import date, timedelta
 
 from erp import (
     FILIAL_PROPACK,
+    PACOTE_PESSOAL,
     amostras_faturadas,
     amostras_pedidos,
     buscar_cliente_por_nome,
@@ -16,23 +17,50 @@ from erp import (
     buscar_vendedor_por_nome,
     carteira_clientes,
     carteira_resumo,
+    compras_entradas,
+    compras_prazo_pagamento,
+    compras_resumo,
+    compras_resumo_niveis,
     cotacoes_abertas,
     cotacoes_periodo,
     crm_acoes,
+    crm_funil_cards,
+    crm_funil_movimentos,
+    crm_funil_resumo,
+    crm_painel,
+    crm_planos_acao,
     crm_resumo_acoes,
+    despesas_lancamentos,
+    despesas_resumo,
+    despesas_resumo_niveis,
     faturamento_detalhe,
+    fitec_fichas,
+    fitec_formulacao,
+    fitec_revisoes,
     listar_cotacoes,
     listar_faturamento,
     listar_pedidos,
     obter_cursor,
+    ordens_compra,
     ordens_producao,
     pedidos_periodo,
+    producao_familia,
+    producao_ordens,
+    producao_resumo,
+    quadro_pessoal,
     resumo_cotacoes,
     resumo_faturamento,
     resumo_pedidos,
     resumo_producao,
     testar_conexao,
+    totais_entradas,
+    totais_fichas,
+    totais_formulacao,
+    totais_lancamentos,
+    totais_ordens_compra,
 )
+from erp.crm import TIPOS_COBRANCA
+from erp.pessoal import MIN_FUNCIONARIOS_MASSA
 from erp.repositorio import GRUPO_NEGOCIO
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -200,6 +228,14 @@ def main() -> None:
     _secao_vinculo()
     _secao_resultado()
     _secao_propack()
+    _secao_faturamento_interno()
+    _secao_compras()
+    _secao_despesas()
+    _secao_fitec()
+    _secao_producao_bag()
+    _secao_quadro_pessoal()
+    _secao_niveis_e_totais()
+    _secao_crm_bag()
 
     print("\nSmoke test concluído com sucesso.")
 
@@ -566,6 +602,687 @@ def _secao_propack() -> None:
         "WHERE o.sk_filial = %s AND p.sk_produto IS NULL", (f,))
     assert sem_produto == 0, f"{sem_produto} OPs com cod_material fora da dim_produtos"
     print("   cod_material casa com dim_produtos.sk_produto (premissa) ok")
+
+
+def _colunas(tabela: str) -> list[str]:
+    """Colunas de uma tabela da gold, na ordem do schema."""
+    with obter_cursor() as cur:
+        cur.execute(
+            "SELECT column_name AS c FROM information_schema.columns "
+            "WHERE table_schema = DATABASE() AND table_name = %s "
+            "ORDER BY ordinal_position", (tabela,))
+        return [r["c"] for r in cur.fetchall()]
+
+
+def _soma(linhas: list[dict], campo: str) -> float:
+    """Soma um campo numérico das linhas de uma tool (nulo = 0)."""
+    return sum(float(r[campo] or 0) for r in linhas)
+
+
+def _secao_faturamento_interno() -> None:
+    """33. Faturamento interno (vendas ao grupo; ETL de7050f, 04/12/2026)."""
+    print("\n33. Faturamento interno (clientes='terceiros'|'grupo'|'todos'):")
+    f = FILIAL_PROPACK
+
+    # Premissa do UNION ALL com *: mesmas colunas, na mesma ordem.
+    col_fat, col_int = _colunas("fato_faturamento"), _colunas("fato_faturamento_interno")
+    assert col_fat == col_int, (
+        "fato_faturamento e fato_faturamento_interno divergiram — o UNION de "
+        f"clientes='todos' quebra. Só no fat: {set(col_fat) - set(col_int)}; "
+        f"só no interno: {set(col_int) - set(col_fat)}"
+    )
+    print(f"   mesmas {len(col_fat)} colunas, mesma ordem (premissa do UNION) ok")
+
+    # Premissa de somar sem duplicar: nenhum cliente nas duas fatos.
+    comuns = _escalar(
+        "SELECT COUNT(DISTINCT t.sk_cliente) FROM fato_faturamento t "
+        "WHERE t.sk_cliente IN (SELECT DISTINCT sk_cliente FROM fato_faturamento_interno)")
+    assert comuns == 0, f"{comuns} cliente(s) nas duas fatos: 'todos' duplicaria notas"
+    print("   clientes de terceiros e do grupo disjuntos (premissa) ok")
+
+    # todos = terceiros + grupo, e 'grupo' = SQL direto.
+    ter = resumo_faturamento(ANO_INI, ANO_FIM, agrupar_por="negocio", filial=f)
+    gru = resumo_faturamento(ANO_INI, ANO_FIM, agrupar_por="negocio", filial=f, clientes="grupo")
+    tod = resumo_faturamento(ANO_INI, ANO_FIM, agrupar_por="tipo_cliente", filial=f,
+                             clientes="todos")
+    v_ter, v_gru = _soma(ter, "total_faturado"), _soma(gru, "total_faturado")
+    v_tod = _soma(tod, "total_faturado")
+    assert abs(v_tod - (v_ter + v_gru)) < 1, f"todos={v_tod} != terceiros+grupo={v_ter + v_gru}"
+    v_sql = float(_escalar(
+        "SELECT COALESCE(SUM(vlr_faturado), 0) FROM fato_faturamento_interno "
+        "WHERE sk_filial = %s AND data_faturamento BETWEEN %s AND %s", (f, ANO_INI, ANO_FIM)))
+    assert abs(v_gru - v_sql) < 1, f"interno PROPACK: tool={v_gru} sql={v_sql}"
+    assert {r["grupo"] for r in tod} <= {"terceiros", "grupo"}, f"tipo_cliente: {tod}"
+    print(f"   PROPACK 2026: terceiros R$ {v_ter:,.0f} + grupo R$ {v_gru:,.0f} "
+          f"= todos R$ {v_tod:,.0f} ok")
+
+    # Margem do interno só com CPV, em qualquer escopo (sem CPV o ERP grava
+    # margem = preço, ~80%).
+    for escopo in (None, f):
+        for r in resumo_faturamento(ANO_INI, ANO_FIM, agrupar_por="negocio",
+                                    filial=escopo, clientes="grupo"):
+            if r["total_cpv"] is None:
+                assert r["total_margem"] is None, (
+                    f"interno sem CPV com margem (filial={escopo}): {r['grupo']} "
+                    f"{r['total_margem']}")
+    for n in faturamento_detalhe(ANO_INI, ANO_FIM, filial=f, clientes="grupo", limite=200):
+        assert n["tipo_cliente"] == "grupo", n
+        if n["vlr_total_cpv"] is None:
+            assert n["vlr_total_margem"] is None, f"nota interna sem CPV com margem: {n}"
+    print("   margem do interno só com CPV (resumo nos 2 escopos e detalhe) ok")
+
+    # Com 'todos' sem filial, a margem dos terceiros continua a coluna crua.
+    if GRUPO_NEGOCIO:
+        mg_ter = _soma(resumo_faturamento(ANO_INI, ANO_FIM, agrupar_por="mes"), "total_margem")
+        mg_tod = sum(float(r["total_margem"] or 0) for r in resumo_faturamento(
+            ANO_INI, ANO_FIM, agrupar_por="tipo_cliente", clientes="todos")
+            if r["grupo"] == "terceiros")
+        assert abs(mg_ter - mg_tod) < 1, f"margem de terceiros mudou no 'todos': {mg_ter} x {mg_tod}"
+        print(f"   margem {GRUPO_NEGOCIO} de terceiros igual em 'todos': R$ {mg_ter:,.0f} ok")
+
+
+def _secao_compras() -> None:
+    """34. Compras: entradas, OCs pendentes e prazo (ETL de7050f, 04/12/2026)."""
+    print("\n34. Compras (entradas, OCs pendentes, prazo de pagamento):")
+
+    por_origem = compras_resumo(ANO_INI, ANO_FIM, agrupar_por="origem")
+    v_tool = _soma(por_origem, "total_entrada")
+    v_sql = float(_escalar(
+        "SELECT COALESCE(SUM(vlr_total_entrada), 0) FROM fato_compras_entrada "
+        "WHERE dat_entrada >= %s AND dat_entrada < %s",
+        (ANO_INI, ANO_FIM + timedelta(days=1))))
+    assert abs(v_tool - v_sql) < 1, f"compras 2026: tool={v_tool} sql={v_sql}"
+    print(f"   entradas 2026 por origem {[(r['grupo'], r['total_entrada']) for r in por_origem]}"
+          f" = SQL direto ok")
+
+    # dat_entrada tem HORA: o último dia do período tem que entrar inteiro.
+    ultimo = _escalar("SELECT DATE(MAX(dat_entrada)) FROM fato_compras_entrada")
+    n_sql = int(_escalar(
+        "SELECT COUNT(*) FROM fato_compras_entrada WHERE DATE(dat_entrada) = %s", (ultimo,)))
+    n_tool = len(compras_entradas(ultimo, ultimo, limite=500))
+    assert n_sql > 0 and n_tool == min(n_sql, 500), (
+        f"entradas de {ultimo}: tool={n_tool} sql={n_sql} (fim do período com hora?)")
+    print(f"   último dia ({ultimo}) entra inteiro: {n_tool} itens ok")
+
+    tot = totais_ordens_compra()
+    n_oc = int(_escalar("SELECT COUNT(*) FROM fato_ordens_compra"))
+    assert int(tot["linhas"]) == n_oc, f"totais OCs: {tot['linhas']} x {n_oc}"
+    atrasadas = ordens_compra(apenas_atrasadas=True, limite=500)
+    assert all(int(o["dias_atraso"]) > 0 for o in atrasadas), "atrasada com dias_atraso 0"
+    assert len(atrasadas) == min(int(tot["linhas_atrasadas"]), 500), (
+        f"atrasadas: lista={len(atrasadas)} totais={tot['linhas_atrasadas']}")
+    print(f"   OCs pendentes: {tot['linhas']} linhas, {tot['ocs']} OCs, "
+          f"{tot['linhas_atrasadas']} atrasadas, saldo líq. R$ {float(tot['saldo_liquido']):,.0f} ok")
+
+    prazo = compras_prazo_pagamento(ANO_INI, ANO_FIM, agrupar_por="filial")
+    p_tool = sum(int(r["parcelas"]) for r in prazo)
+    p_sql = int(_escalar(
+        "SELECT COUNT(*) FROM fato_compras_prazo_pagamento "
+        "WHERE dat_entrada >= %s AND dat_entrada < %s", (ANO_INI, ANO_FIM + timedelta(days=1))))
+    assert p_tool == p_sql, f"prazo: tool={p_tool} sql={p_sql}"
+    print(f"   prazo por filial: {p_tool} parcelas = SQL direto ok "
+          f"{[(r['grupo'], r['prazo_medio_dias']) for r in prazo]}")
+
+    try:
+        compras_resumo(ANO_INI, ANO_FIM, filial="63-1")
+        raise AssertionError("filial '63-1' deveria ser recusada")
+    except ValueError:
+        print("   filial em formato inválido recusada ok")
+
+
+# Contas de folha: têm de estar TODAS no pacote PESSOAL — a máscara do
+# favorecido (nomes de pessoas físicas) é por pacote.
+_CONTAS_FOLHA = (
+    "SALARIO%", "%ORDENADO%", "%PRO LABORE%", "FERIAS%", "13%SALARIO%",
+    "%RESCISAO%", "FGTS%", "PREVIDENCIA SOCIAL%", "HORA EXTRA%",
+)
+
+
+def _secao_despesas() -> None:
+    """35. Despesas da indústria, COM a folha desde 11/12/2026 (ETL de7050f)."""
+    print("\n35. Despesas da indústria (custo fixo, com a folha mascarada):")
+
+    # Premissa de somar a meta: uma linha de meta por conta × mês × seção.
+    repetidas = _escalar(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM fato_despesas_industria WHERE vlr_meta <> 0 "
+        "GROUP BY sk_filial, nro_seq_cta, dat_referencia, cod_depto, cod_secao "
+        "HAVING COUNT(*) > 1) x")
+    assert repetidas == 0, f"{repetidas} grupos com meta repetida: SUM(meta) inflaria"
+    print("   meta sem repetição por conta × mês × seção (premissa) ok")
+
+    # A máscara do favorecido é por pacote: conta de folha fora do pacote 1
+    # mostraria o nome de quem recebeu.
+    likes = " OR ".join(["des_conta LIKE %s"] * len(_CONTAS_FOLHA))
+    fora = _escalar(
+        f"SELECT COUNT(*) FROM fato_despesas_industria "
+        f"WHERE cod_pacote <> %s AND ({likes})", (PACOTE_PESSOAL, *_CONTAS_FOLHA))
+    assert fora == 0, (
+        f"{fora} lançamentos de folha FORA do pacote {PACOTE_PESSOAL}: a máscara do "
+        "favorecido não os cobre — revise erp/despesas.py")
+
+    # A folha entra por padrão e sai com excluir_pessoal.
+    pacotes = {r["grupo"] for r in despesas_resumo(ANO_INI, ANO_FIM, agrupar_por="pacote",
+                                                   limite=500)}
+    assert "PESSOAL" in pacotes, f"pacote PESSOAL deveria estar no resumo: {pacotes}"
+    sem = {r["grupo"] for r in despesas_resumo(ANO_INI, ANO_FIM, agrupar_por="pacote",
+                                               limite=500, excluir_pessoal=True)}
+    assert "PESSOAL" not in sem, f"excluir_pessoal não tirou a folha: {sem}"
+
+    # Favorecido e nota mascarados na folha: lançamentos, agrupamento e filtro.
+    folha = despesas_lancamentos(ANO_INI, ANO_FIM, pacote="PESSOAL", ordenar_por="valor",
+                                 limite=500)
+    assert folha and all(r["pacote"] == "PESSOAL" for r in folha), "pacote PESSOAL"
+    vazou = [r for r in folha if r["fornecedor"] or r["cod_fornecedor"] or r["nro_nota"]]
+    assert not vazou, f"{len(vazou)} lançamentos da folha com favorecido/nota expostos"
+    grupos_forn = despesas_resumo(ANO_INI, ANO_FIM, agrupar_por="fornecedor",
+                                  pacote="PESSOAL", limite=500)
+    assert [r["grupo"] for r in grupos_forn] == [None], (
+        f"agrupamento por fornecedor expôs favorecidos da folha: {len(grupos_forn)} grupos")
+    nome = _escalar(
+        "SELECT MIN(nom_pessoa) FROM fato_despesas_industria WHERE cod_pacote = %s "
+        "AND COALESCE(nom_pessoa, '') <> '' AND vlr_realizado <> 0 "
+        "AND dat_referencia BETWEEN %s AND %s", (PACOTE_PESSOAL, ANO_INI, ANO_FIM))
+    if nome:
+        achou = despesas_lancamentos(ANO_INI, ANO_FIM, fornecedor=str(nome), limite=500)
+        assert not [r for r in achou if r["pacote"] == "PESSOAL"], (
+            "filtro fornecedor alcançou a folha (revelaria o valor pago à pessoa)")
+    print(f"   folha no resumo, fora com excluir_pessoal; favorecido/nota nulos em "
+          f"{len(folha)} lançamentos; agrupamento e filtro por fornecedor não a alcançam ok")
+
+    por_ano = despesas_resumo(ANO_INI, ANO_FIM, agrupar_por="ano")
+    r_tool, m_tool = _soma(por_ano, "realizado"), _soma(por_ano, "meta")
+    r_sql = float(_escalar(
+        "SELECT COALESCE(SUM(vlr_realizado), 0) FROM fato_despesas_industria "
+        "WHERE dat_referencia BETWEEN %s AND %s", (ANO_INI, ANO_FIM)))
+    assert abs(r_tool - r_sql) < 1, f"despesas 2026: tool={r_tool} sql={r_sql}"
+    for r in por_ano:
+        assert abs(float(r["variacao"]) - (float(r["realizado"]) - float(r["meta"]))) < 0.05, r
+    sem_ano = despesas_resumo(ANO_INI, ANO_FIM, agrupar_por="ano", excluir_pessoal=True)
+    r_sem = _soma(sem_ano, "realizado")
+    r_sem_sql = float(_escalar(
+        "SELECT COALESCE(SUM(vlr_realizado), 0) FROM fato_despesas_industria "
+        "WHERE cod_pacote <> %s AND dat_referencia BETWEEN %s AND %s",
+        (PACOTE_PESSOAL, ANO_INI, ANO_FIM)))
+    assert abs(r_sem - r_sem_sql) < 1, f"sem folha 2026: tool={r_sem} sql={r_sem_sql}"
+    print(f"   2026 com folha: realizado R$ {r_tool:,.0f} x meta R$ {m_tool:,.0f}; sem "
+          f"folha R$ {r_sem:,.0f} — ambos = SQL direto; variacao = realizado − meta ok")
+
+    # Período mensal: início no meio do mês não perde o próprio mês.
+    meio = despesas_resumo(date(2026, 10, 15), date(2026, 10, 31), agrupar_por="mes")
+    assert [r["grupo"] for r in meio] == ["2026-10"], f"período mensal: {meio}"
+    print("   início no meio do mês mantém o mês ok")
+
+
+def _secao_fitec() -> None:
+    """36. Fichas técnicas dos bags (planilhas FITEC, 04/12/2026) — sem custo."""
+    from erp.fitec import _num_fitec
+
+    print("\n36. FITEC — fichas técnicas, formulação e revisões:")
+
+    # Premissas da chave da ficha e do elo com o ERP.
+    with obter_cursor() as cur:
+        cur.execute("SELECT num_fitec FROM fitec")
+        numeros = [r["num_fitec"] for r in cur.fetchall()]
+    fora = [n for n in numeros if _num_fitec(n) != n]
+    assert not fora, f"num_fitec fora do padrão CFN-NNN (a normalização erraria): {fora[:10]}"
+    nao_num = _escalar(
+        "SELECT COUNT(*) FROM fitec WHERE TRIM(cod_sistema) NOT REGEXP '^[0-9]+$'")
+    assert nao_num == 0, f"{nao_num} fichas com cod_sistema não numérico (CAST viraria 0)"
+    repetidos = _escalar(
+        "SELECT COUNT(*) FROM (SELECT TRIM(cod_sistema) c FROM fitec "
+        "GROUP BY c HAVING COUNT(*) > 1) x")
+    assert repetidos == 0, f"{repetidos} cod_sistema em mais de uma ficha"
+    print(f"   {len(numeros)} fichas no padrão CFN-NNN; cod_sistema numérico e único ok")
+
+    # Totais = SQL direto.
+    tot = totais_fichas()
+    assert tot["fichas"] == len(numeros), f"totais_fichas={tot} x {len(numeros)}"
+    com_erp = _escalar(
+        "SELECT COUNT(*) FROM fitec f JOIN dim_produtos p "
+        "ON CAST(p.sk_produto AS CHAR) = TRIM(f.cod_sistema)")
+    assert tot["fichas_com_produto_erp"] == com_erp, f"{tot} x SQL {com_erp}"
+    print(f"   totais: {tot['fichas']} fichas, {com_erp} com produto no ERP "
+          f"({com_erp / tot['fichas']:.0%}), última carga {tot['ultima_atualizacao']}")
+
+    # Ordem natural e paginação.
+    todas = fitec_fichas(limite=500)
+    nums = [int(f["num_fitec"][4:]) for f in todas]
+    assert nums == sorted(nums), "fitec_fichas fora da ordem numérica"
+    pag2 = fitec_fichas(limite=500, offset=500)
+    assert not {f["num_fitec"] for f in todas} & {f["num_fitec"] for f in pag2}, "offset repete"
+    print("   ordem numérica e paginação sem repetição ok")
+
+    # Busca pelo número só com dígitos e ida e volta pelo sk_produto.
+    alvo = next(f for f in todas if f["produto_erp"] and f["componentes"] > 3)
+    por_num = fitec_fichas(num_fitec=str(int(alvo["num_fitec"][4:])))
+    assert [f["num_fitec"] for f in por_num] == [alvo["num_fitec"]], por_num
+    por_sk = fitec_fichas(sk_produto=int(alvo["sk_produto"]))
+    assert [f["num_fitec"] for f in por_sk] == [alvo["num_fitec"]], por_sk
+    print(f"   {alvo['num_fitec']} por número e por sk_produto={alvo['sk_produto']} "
+          f"-> {alvo['produto_erp']!r} ok")
+
+    # Formulação da ficha: lista = totais = SQL; peso fecha com o cabeçalho.
+    comps = fitec_formulacao(num_fitec=alvo["num_fitec"])
+    tform = totais_formulacao(num_fitec=alvo["num_fitec"])
+    n_sql = _escalar(
+        "SELECT COUNT(*) FROM fitec_formulacao WHERE num_fitec = %s", (alvo["num_fitec"],))
+    assert len(comps) == tform["componentes"] == n_sql == alvo["componentes"], (
+        f"formulação: lista={len(comps)} totais={tform} sql={n_sql}")
+    assert [c["ordem"] for c in comps] == sorted(c["ordem"] for c in comps), "ordem"
+    sem_emb = fitec_formulacao(num_fitec=alvo["num_fitec"], incluir_embalagem=False)
+    assert all(not c["is_embalagem"] for c in sem_emb)
+    peso = sum(float(c["peso_kg"] or 0) for c in sem_emb)
+    print(f"   formulação: {len(comps)} componentes; peso sem embalagem {peso:.3f} kg "
+          f"x cabeçalho {float(alvo['peso_bag_vazio_kg']):.3f} kg")
+
+    # Busca inversa por matéria-prima = SQL direto.
+    mp = max(comps, key=lambda c: float(c["peso_kg"] or 0))["cod_mp"]
+    inv = totais_formulacao(cod_mp=mp)
+    fichas_sql = _escalar(
+        "SELECT COUNT(DISTINCT num_fitec) FROM fitec_formulacao WHERE cod_mp = %s", (mp,))
+    assert inv["fichas"] == fichas_sql and inv["materias_primas"] == 1, f"{inv} x {fichas_sql}"
+    print(f"   busca inversa: MP {mp} em {fichas_sql} fichas = SQL ok")
+
+    try:
+        fitec_formulacao()
+    except ValueError:
+        print("   formulação sem filtro recusada ok")
+    else:
+        raise AssertionError("fitec_formulacao sem filtro devolveu a base inteira")
+
+    # Revisões: ordem por seq e período sem as datas vazias.
+    com_rev = next((f for f in todas if f["revisoes_registradas"] > 1), None)
+    if com_rev:
+        revs = fitec_revisoes(num_fitec=com_rev["num_fitec"])
+        seqs = [r["seq"] for r in revs]
+        assert seqs == sorted(seqs, reverse=True), f"revisões fora de ordem: {seqs}"
+        assert len(revs) == com_rev["revisoes_registradas"]
+    no_periodo = fitec_revisoes(data_inicio=ANO_INI, data_fim=ANO_FIM, limite=500)
+    assert all(r["data"] is not None for r in no_periodo), "período trouxe revisão sem data"
+    print(f"   revisões: ordem por seq ok; {len(no_periodo)} com data em 2026 "
+          "(as sem data ficam fora do período)")
+
+    # Custo fora de propósito: nenhuma coluna de custo/margem sai.
+    chaves = set(alvo) | set(comps[0]) | (set(no_periodo[0]) if no_periodo else set())
+    vazou = {c for c in chaves if "custo" in c or "margem" in c or "vlr" in c}
+    assert not vazou, f"coluna de custo exposta nas tools FITEC: {vazou}"
+    print("   nenhuma coluna de custo/margem exposta ok")
+
+
+def _secao_producao_bag() -> None:
+    """37. OPs das fábricas de bag: origem + derivadas, sem a PROPACK (04/12/2026)."""
+    print("\n37. Ordens de produção das fábricas de bag (origem + derivadas):")
+    ini, fim = date(2025, 1, 1), date.today()
+
+    # Premissas da hierarquia e do período.
+    viol = _escalar(
+        "SELECT COUNT(*) FROM fato_ordens_producao WHERE "
+        "(tipo_op = 'ORIGEM' AND op_origem IS NOT NULL) OR "
+        "(tipo_op = 'FILHA' AND op_origem IS NULL) OR tipo_op NOT IN ('ORIGEM', 'FILHA')")
+    assert viol == 0, f"{viol} OPs violam origem=sem pai / derivada=com pai"
+    com_hora = _escalar(
+        "SELECT COUNT(*) FROM fato_ordens_producao WHERE TIME(dat_producao) <> '00:00:00'")
+    assert com_hora == 0, f"dat_producao passou a ter hora ({com_hora}): revise o período"
+    with obter_cursor() as cur:
+        cur.execute(
+            "WITH RECURSIVE arv AS ("
+            " SELECT num_op, 0 AS nivel, CAST(num_op AS CHAR(1000)) AS caminho"
+            "   FROM fato_ordens_producao WHERE tipo_op = 'ORIGEM'"
+            " UNION ALL"
+            " SELECT f.num_op, a.nivel + 1, CONCAT(a.caminho, ',', f.num_op)"
+            "   FROM fato_ordens_producao f JOIN arv a ON f.op_origem = a.num_op"
+            "  WHERE FIND_IN_SET(f.num_op, a.caminho) = 0 AND a.nivel < 10)"
+            " SELECT MAX(nivel) AS prof FROM arv")
+        prof = cur.fetchone()["prof"]
+    assert prof <= 5, f"árvore de OPs com {prof} níveis — revise _MAX_NIVEL e as docstrings"
+    print(f"   origem sem pai / derivada com pai, sem hora, profundidade {prof} ok")
+
+    # Escopo: tudo menos a 63_1, e o total bate com o SQL direto.
+    por_filial = producao_resumo(ini, fim, agrupar_por="filial", tipo=None)
+    assert not any(str(r["grupo"]).startswith("63_1") for r in por_filial), "PROPACK no escopo"
+    n_sql = _escalar(
+        "SELECT COUNT(*) FROM fato_ordens_producao WHERE sk_filial <> %s "
+        "AND dat_producao BETWEEN %s AND %s", (FILIAL_PROPACK, ini, fim))
+    n_tool = sum(int(r["qtd_ops"]) for r in por_filial)
+    assert n_tool == n_sql, f"OPs: tool={n_tool} sql={n_sql}"
+    por_tipo = {r["grupo"]: int(r["qtd_ops"])
+                for r in producao_resumo(ini, fim, agrupar_por="tipo", tipo=None)}
+    origens_sql = _escalar(
+        "SELECT COUNT(*) FROM fato_ordens_producao WHERE sk_filial <> %s AND tipo_op = 'ORIGEM' "
+        "AND dat_producao BETWEEN %s AND %s", (FILIAL_PROPACK, ini, fim))
+    assert por_tipo.get("origem") == origens_sql, f"{por_tipo} x origens {origens_sql}"
+    print(f"   {n_tool} OPs sem a 63_1 = SQL; {por_tipo} ok")
+    bags = producao_resumo(ini, fim, agrupar_por="linha", linha="cfn-")
+    assert [r["grupo"] for r in bags] == ["CFN-"], f"filtro linha: {bags}"
+    bags_sql = _escalar(
+        "SELECT COUNT(*) FROM fato_ordens_producao f JOIN dim_produtos p "
+        "ON p.sk_produto = f.cod_material WHERE f.sk_filial <> %s AND f.tipo_op = 'ORIGEM' "
+        "AND p.linha_produto = 'CFN-' AND f.dat_producao BETWEEN %s AND %s",
+        (FILIAL_PROPACK, ini, fim))
+    assert int(bags[0]["qtd_ops"]) == bags_sql, f"bags: {bags} x {bags_sql}"
+    print(f"   origens de bag (linha CFN-): {bags_sql} OPs, "
+          f"{float(bags[0]['qtd_programada']):,.0f} peças = SQL ok")
+    try:
+        producao_ordens(filial=FILIAL_PROPACK)
+    except ValueError:
+        print("   filial 63_1 recusada (vai para as propack_*) ok")
+    else:
+        raise AssertionError("producao_ordens aceitou a PROPACK — dupla contagem com propack_*")
+
+    # Bag com ficha: filtro por num_fitec e contagem de derivadas.
+    with obter_cursor() as cur:
+        cur.execute(
+            "SELECT o.num_op, COUNT(d.num_op) AS n FROM fato_ordens_producao o "
+            "JOIN fato_ordens_producao d ON d.op_origem = o.num_op AND d.num_op <> o.num_op "
+            "WHERE o.tipo_op = 'ORIGEM' AND o.des_geral LIKE 'CFN-%%' AND o.sk_filial <> %s "
+            "GROUP BY o.num_op HAVING n >= 5 ORDER BY o.num_op DESC LIMIT 1", (FILIAL_PROPACK,))
+        alvo = cur.fetchone()
+    op, n_filhas = int(alvo["num_op"]), int(alvo["n"])
+    fam = producao_familia(op)
+    raiz = fam[0]
+    assert raiz["num_op"] == op and raiz["tipo"] == "origem" and raiz["nivel"] == 0, raiz
+    assert raiz["num_fitec"], f"origem CFN sem num_fitec: {raiz}"
+    nivel1 = [r for r in fam if r["nivel"] == 1]
+    assert len(nivel1) == n_filhas, f"derivadas diretas: árvore={len(nivel1)} sql={n_filhas}"
+    assert len({r["num_op"] for r in fam}) == len(fam), "OP repetida na família"
+    do_filho = producao_familia(int(nivel1[0]["num_op"]))
+    assert {r["num_op"] for r in do_filho} == {r["num_op"] for r in fam}, (
+        "família vista da derivada difere da vista da origem")
+    da_ficha = producao_ordens(num_fitec=raiz["num_fitec"], tipo="origem", limite=500)
+    assert da_ficha and all(r["num_fitec"] == raiz["num_fitec"] for r in da_ficha), "num_fitec"
+    assert op in {r["num_op"] for r in da_ficha}
+    linha = next(r for r in da_ficha if r["num_op"] == op)
+    assert linha["derivadas"] == n_filhas, f"derivadas={linha['derivadas']} x {n_filhas}"
+    print(f"   família da OP {op} ({raiz['num_fitec']}): {len(fam)} OPs, {n_filhas} derivadas "
+          "diretas = SQL; igual vista de uma derivada; filtro por ficha ok")
+
+    # Autorreferência / ciclo: a árvore termina e não repete OP.
+    auto = _escalar(
+        "SELECT MIN(num_op) FROM fato_ordens_producao WHERE op_origem = num_op")
+    if auto is not None:
+        fam_auto = producao_familia(int(auto))
+        assert len({r["num_op"] for r in fam_auto}) == len(fam_auto), "loop na autorreferência"
+        print(f"   OP {auto} (pai = ela mesma): árvore com {len(fam_auto)} OPs, sem loop ok")
+
+
+_COLUNAS_QUADRO = {
+    "sk_filial", "dat_referencia", "ano", "mes", "cod_empresa", "cod_filial",
+    "dpto_criado", "funcionarios", "headcount", "admissoes_mes", "rescisoes_mes",
+    "saidas_mes", "massa_salarial", "dat_carga",
+}
+
+
+def _secao_quadro_pessoal() -> None:
+    """38. Quadro de pessoal agregado: headcount + massa salarial (11/12/2026)."""
+    print("\n38. Quadro de pessoal (headcount + massa salarial, agregado):")
+
+    # A gold não pode ganhar dado individual (código, nome, cargo, salário de
+    # alguém): coluna nova obriga a rever a exposição antes de seguir.
+    with obter_cursor() as cur:
+        cur.execute("SHOW COLUMNS FROM fato_quadro_pessoal")
+        colunas = {r["Field"].lower() for r in cur.fetchall()}
+    assert colunas == _COLUNAS_QUADRO, (
+        f"colunas da fato_quadro_pessoal mudaram: +{sorted(colunas - _COLUNAS_QUADRO)} "
+        f"-{sorted(_COLUNAS_QUADRO - colunas)} — revise a privacidade em erp/pessoal.py")
+    dup = _escalar(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM fato_quadro_pessoal "
+        "GROUP BY dat_referencia, sk_filial, dpto_criado HAVING COUNT(*) > 1) x")
+    assert dup == 0, f"{dup} grupos mês × filial × área repetidos: o grão mudou"
+
+    # Totais por mês = SQL direto.
+    total = quadro_pessoal(agrupar_por="total", limite=500)
+    with obter_cursor() as cur:
+        cur.execute(
+            "SELECT DATE_FORMAT(dat_referencia, '%Y-%m') AS mes, SUM(funcionarios) AS f, "
+            "SUM(headcount) AS h, SUM(admissoes_mes) AS a, SUM(saidas_mes) AS s, "
+            "SUM(massa_salarial) AS m FROM fato_quadro_pessoal GROUP BY 1 ORDER BY 1")
+        ref = cur.fetchall()
+    assert [r["mes"] for r in total] == [r["mes"] for r in ref], "meses/ordem divergem do SQL"
+    for t, r in zip(total, ref):
+        assert (t["funcionarios"], t["headcount"], t["admissoes"]) == (
+            int(r["f"]), int(r["h"]), int(r["a"])), (t, r)
+        assert t["saidas"] == (None if r["s"] is None else int(r["s"])), (t, r)
+        assert abs(float(t["massa_salarial"]) - float(r["m"])) < 0.01, (t, r)
+    assert total[0]["saidas"] is None, "1º mês da série deveria ter saídas nulas"
+    assert set(total[0]) == {
+        "mes", "grupo", "funcionarios", "headcount", "admissoes", "saidas",
+        "massa_salarial", "salario_medio"}, f"colunas expostas mudaram: {sorted(total[0])}"
+
+    # Filiais somam o total, mês a mês.
+    por_filial = quadro_pessoal(agrupar_por="filial", limite=500)
+    for t in total:
+        do_mes = [r for r in por_filial if r["mes"] == t["mes"]]
+        assert sum(r["funcionarios"] for r in do_mes) == t["funcionarios"], t["mes"]
+        assert abs(sum(float(r["massa_salarial"]) for r in do_mes)
+                   - float(t["massa_salarial"])) < 0.05, t["mes"]
+
+    # Limite corta os meses ANTIGOS e mantém a ordem cronológica.
+    ultimos = quadro_pessoal(agrupar_por="total", limite=3)
+    assert [r["mes"] for r in ultimos] == [r["mes"] for r in total][-3:], ultimos
+
+    # Piso de privacidade: acima dele a massa some; abaixo do padrão não desce.
+    alto = quadro_pessoal(agrupar_por="filial", limite=500, minimo_massa=10)
+    for r in alto:
+        assert (r["massa_salarial"] is None) == (r["funcionarios"] < 10), r
+    ocultos = sum(r["massa_salarial"] is None for r in alto)
+    baixo = quadro_pessoal(agrupar_por="filial", limite=500, minimo_massa=0)
+    assert baixo == por_filial, "minimo_massa abaixo do piso alterou a resposta"
+    for r in por_filial:
+        assert (r["massa_salarial"] is None) == (r["funcionarios"] < MIN_FUNCIONARIOS_MASSA), r
+
+    # Filtro de filial.
+    prosper = quadro_pessoal(agrupar_por="filial", filial="62_1", limite=500)
+    assert prosper and all(r["grupo"].startswith("62_1") for r in prosper), prosper
+    try:
+        quadro_pessoal(filial="CLI")
+        raise AssertionError("filial inválida deveria levantar ValueError")
+    except ValueError:
+        pass
+
+    ult = total[-1]
+    print(f"   {len(total)} meses ({total[0]['mes']} a {ult['mes']}) = SQL; filiais somam o "
+          f"total; {ult['mes']}: headcount {ult['headcount']}, massa R$ "
+          f"{float(ult['massa_salarial']):,.0f}")
+    print(f"   piso de privacidade ok (com 10: {ocultos} linhas ocultas; padrão "
+          f"{MIN_FUNCIONARIOS_MASSA} não desce); sem coluna individual ok")
+
+
+def _secao_niveis_e_totais() -> None:
+    """39. Abertura em níveis e totais do detalhe de compras e despesas (16/12/2026)."""
+    print("\n39. Compras e despesas: abertura em níveis e totais do detalhe:")
+    mes_ini, mes_fim = date(2026, 1, 1), date(2026, 11, 30)
+
+    # Despesas: níveis = SQL (combinações e soma) e a máscara da folha vale.
+    linhas, grupos = despesas_resumo_niveis(
+        mes_ini, mes_fim, ["pacote", "mes"], limite=500)
+    ref = _escalar(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM fato_despesas_industria "
+        "WHERE dat_referencia BETWEEN %s AND %s GROUP BY des_pacote, dat_referencia) x",
+        (mes_ini, mes_fim))
+    assert grupos == ref and len(linhas) == ref, (grupos, len(linhas), ref)
+    assert list(linhas[0])[:2] == ["pacote", "mes"], list(linhas[0])
+    total = _escalar(
+        "SELECT SUM(vlr_realizado) FROM fato_despesas_industria "
+        "WHERE dat_referencia BETWEEN %s AND %s", (mes_ini, mes_fim))
+    assert abs(_soma(linhas, "realizado") - float(total)) < 1, (_soma(linhas, "realizado"), total)
+    # Ordem de relatório: pacote em blocos por subtotal decrescente, mês crescente.
+    blocos: list[str] = []
+    for r in linhas:
+        if not blocos or blocos[-1] != r["pacote"]:
+            blocos.append(r["pacote"])
+    assert len(blocos) == len(set(blocos)), "pacote fora de bloco contíguo"
+    sub = [_soma([r for r in linhas if r["pacote"] == b], "realizado") for b in blocos]
+    assert all(a >= b - 0.01 for a, b in zip(sub, sub[1:])), sub
+    for a, b in zip(linhas, linhas[1:]):
+        assert a["pacote"] != b["pacote"] or a["mes"] < b["mes"], (a, b)
+    # Com corte: grupos_no_filtro segue contando tudo, e o corte é o topo do relatório.
+    cortado, grupos_c = despesas_resumo_niveis(mes_ini, mes_fim, ["pacote", "mes"], limite=5)
+    assert len(cortado) == 5 and grupos_c == grupos and cortado == linhas[:5]
+    folha, _ = despesas_resumo_niveis(
+        mes_ini, mes_fim, ["fornecedor", "subpacote"], pacote="PESSOAL", limite=500)
+    assert {r["fornecedor"] for r in folha} == {None}, "favorecido da folha vazou nos níveis"
+    for invalido in (["mes", "mes"], ["mes", "conta", "secao", "area"], ["mes", "xpto"], []):
+        try:
+            despesas_resumo_niveis(mes_ini, mes_fim, invalido)
+            raise AssertionError(f"agrupar_por {invalido} deveria levantar ValueError")
+        except ValueError:
+            pass
+
+    # Despesas: totais do detalhe = o que o detalhe pagina, página a página.
+    filtros = dict(data_inicio=mes_ini, data_fim=mes_fim, pacote="MANUTEN")
+    tot = totais_lancamentos(**filtros)
+    paginas = [despesas_lancamentos(**filtros, limite=500)]
+    while len(paginas[-1]) == 500:
+        paginas.append(despesas_lancamentos(**filtros, limite=500, offset=500 * len(paginas)))
+    todas = [r for p in paginas for r in p]
+    assert len(todas) == tot["lancamentos"], (len(todas), tot["lancamentos"])
+    assert abs(_soma(todas, "vlr_realizado") - float(tot["realizado"])) < 0.05, tot
+    assert tot["linhas"] > tot["lancamentos"], "as linhas de meta deveriam contar em `linhas`"
+
+    # Compras: níveis = total do resumo; totais do detalhe = SQL.
+    niveis, grupos_n = compras_resumo_niveis(
+        mes_ini, mes_fim, ["subgrupo", "fornecedor", "mes"], limite=500)
+    assert list(niveis[0])[:3] == ["subgrupo", "fornecedor", "mes"], list(niveis[0])
+    sub_forn, grupos_sf = compras_resumo_niveis(
+        mes_ini, mes_fim, ["subgrupo", "fornecedor"], limite=500)
+    assert len(sub_forn) == grupos_sf, "subgrupo × fornecedor passou de 500: ajuste o teste"
+    por_origem = compras_resumo(mes_ini, mes_fim, agrupar_por="origem")
+    assert abs(_soma(sub_forn, "total_entrada") - _soma(por_origem, "total_entrada")) < 1
+    tot_c = totais_entradas(mes_ini, mes_fim, subgrupo="RESINA")
+    ref_c = _escalar(
+        "SELECT COUNT(*) FROM fato_compras_entrada WHERE dat_entrada >= %s "
+        "AND dat_entrada < %s AND des_subgrupo LIKE %s",
+        (mes_ini, mes_fim + timedelta(days=1), "%RESINA%"))
+    assert tot_c["itens"] == ref_c, (tot_c["itens"], ref_c)
+    resinas = compras_resumo(mes_ini, mes_fim, agrupar_por="subgrupo", subgrupo="RESINA")
+    assert abs(float(tot_c["total_entrada"]) - _soma(resinas, "total_entrada")) < 0.05
+
+    print(f"   despesas pacote × mês: {grupos} combinações = SQL, soma = total, ordem de "
+          f"relatório ok; folha mascarada; totais da manutenção = {len(paginas)} páginas "
+          f"({tot['lancamentos']} lançamentos)")
+    print(f"   compras: subgrupo × fornecedor soma o total ({grupos_sf} combinações); "
+          f"3 níveis = {grupos_n}; totais das resinas = SQL ({tot_c['itens']} itens, "
+          f"R$ {float(tot_c['total_entrada']):,.0f})")
+
+
+
+def _secao_crm_bag() -> None:
+    """40. CRM do BAG lido nas tabelas do app: motivo, funil, painel, planos (16/12/2026)."""
+    print("\n40. CRM do BAG — motivo da ação, funil, painel de cobranças, planos:")
+
+    # Motivo: vem da tabela crm_acoes por JOIN; toda ação da view precisa casar.
+    sem_par = _escalar(
+        "SELECT COUNT(*) FROM vw_crm_acoes a "
+        "LEFT JOIN crm_acoes c ON c.id = a.acao_id WHERE c.id IS NULL")
+    assert sem_par == 0, f"{sem_par} ações da view sem linha em crm_acoes (motivo sumiria)"
+    por_motivo = crm_resumo_acoes(agrupar_por="motivo", limite=100)
+    total_acoes = _escalar("SELECT COUNT(*) FROM vw_crm_acoes")
+    assert sum(r["total"] for r in por_motivo) == total_acoes, "motivo não soma o total"
+    motivos = [r["grupo"] for r in por_motivo if r["grupo"]]
+    if motivos:
+        amostra = crm_acoes(motivo=motivos[0], limite=20)
+        assert amostra and all(a["motivo"] == motivos[0] for a in amostra), "filtro motivo"
+
+    # Funil: soma = tabela, etapa na ordem do quadro, níveis somam, cards = resumo.
+    for quadro, tabela, board in (("vendedor", "crm_kanban", "crm"),
+                                  ("sdr", "crm_kanban_sdr", "sdr")):
+        n_cards = _escalar(f"SELECT COUNT(*) FROM {tabela}")
+        linhas, grupos, totais = crm_funil_resumo(quadro=quadro, limite=100)
+        assert sum(r["cards"] for r in linhas) == n_cards == totais["cards"], quadro
+        sem_rotulo = _escalar(
+            f"SELECT COUNT(*) FROM {tabela} k LEFT JOIN crm_kanban_etapas e "
+            "ON e.board = %s AND e.id = k.etapa WHERE e.id IS NULL", (board,))
+        assert sem_rotulo == 0, f"{sem_rotulo} cards do quadro {quadro} com etapa sem rótulo"
+        with obter_cursor() as cur:
+            cur.execute("SELECT label FROM crm_kanban_etapas WHERE board = %s "
+                        "ORDER BY posicao", (board,))
+            ordem = [r["label"] for r in cur.fetchall()]
+        etapas = [r["etapa"] for r in linhas]
+        assert etapas == [e for e in ordem if e in etapas], f"ordem das etapas: {etapas}"
+        cards, no_filtro = crm_funil_cards(quadro=quadro, etapa=etapas[0], limite=1)
+        assert no_filtro == linhas[0]["cards"], (quadro, no_filtro, linhas[0]["cards"])
+        # "Na etapa desde" = último movimento: ele precisa bater com a etapa atual.
+        divergentes = _escalar(
+            f"""SELECT COUNT(*) FROM (
+                    SELECT card_id, etapa_destino, ROW_NUMBER() OVER (
+                        PARTITION BY card_id ORDER BY criado_em DESC, id DESC) AS rn
+                    FROM crm_kanban_movimentos WHERE board = %s) m
+                JOIN {tabela} k ON k.id = m.card_id
+                WHERE m.rn = 1 AND NOT (m.etapa_destino <=> k.etapa)""", (board,))
+        assert divergentes == 0, f"{divergentes} cards do {quadro} fora da etapa do último movimento"
+    n_vend = _escalar("SELECT COUNT(*) FROM crm_kanban")
+    niveis, grupos_n, _ = crm_funil_resumo(agrupar_por=["responsavel", "etapa"], limite=500)
+    assert grupos_n <= 500 and sum(r["cards"] for r in niveis) == n_vend, "responsavel × etapa"
+    assert all(r["responsavel"] for r in niveis), "card sem vendedor na dim_vendedores"
+    try:
+        crm_funil_resumo(quadro="sdr", sk_vendedor=1)
+        raise AssertionError("o quadro sdr deveria recusar sk_vendedor")
+    except ValueError:
+        pass
+
+    # Movimentos: total = tabela; transições somam o total.
+    n_mov = _escalar("SELECT COUNT(*) FROM crm_kanban_movimentos")
+    _, no_filtro_mov, transicoes = crm_funil_movimentos(limite=1)
+    assert no_filtro_mov == n_mov, (no_filtro_mov, n_mov)
+    if len(transicoes) < 100:
+        assert sum(t["movimentos"] for t in transicoes) == n_mov, "transições não somam"
+
+    # Painel: itens = tabela; o placar confere com as cobranças do dia.
+    painel = crm_painel(listar=True, limite=500)
+    data_p = painel["data"]
+    assert data_p is not None, "painel sem foto"
+    n_cob = _escalar("SELECT COUNT(*) FROM crm_painel_cobrancas WHERE data = %s", (data_p,))
+    assert sum(r["itens"] for r in painel["linhas"]) == n_cob, "resumo do painel"
+    tipos = {r["tipo"] for r in painel["linhas"]}
+    assert tipos <= set(TIPOS_COBRANCA), f"tipo de cobrança novo: {tipos - set(TIPOS_COBRANCA)}"
+    prefixos = _escalar(
+        "SELECT GROUP_CONCAT(DISTINCT SUBSTRING_INDEX(chave, ':', 1)) "
+        "FROM crm_painel_cobrancas WHERE data = %s", (data_p,))
+    assert set(prefixos.split(",")) <= {"acao", "ativo", "cot", "prosp", "semdono"}, prefixos
+    if n_cob <= 500:
+        sem_alvo = [i["tipo"] for i in painel["itens"] if not i["alvo"]]
+        assert not sem_alvo, f"{len(sem_alvo)} cobranças sem alvo: {set(sem_alvo)}"
+    placar = {k["chave"]: float(k["valor"]) for k in painel["placar"]}
+    por_tipo = {r["tipo"]: r for r in painel["linhas"]}
+
+    def _n(tipo: str) -> int:
+        return por_tipo.get(tipo, {}).get("itens", 0)
+
+    def _rs(tipo: str) -> float:
+        return float(por_tipo.get(tipo, {}).get("valor", 0) or 0)
+
+    conferencias = {
+        "cob_abertas": n_cob,
+        "cot_aband_n": _n("cot_abandonada"),
+        "cot_aband_rs": _rs("cot_abandonada"),
+        "cot_sem_fu_n": _n("cot_sem_followup"),
+        "cot_sem_fu_rs": _rs("cot_sem_followup"),
+        "sem_dono_n": _n("sem_dono"),
+        "sem_dono_rs": _rs("sem_dono"),
+        "rs_risco": _rs("cot_abandonada") + _rs("cot_sem_followup") + _rs("ativo_sem_ativ"),
+    }
+    for chave, esperado in conferencias.items():
+        if chave in placar:
+            assert abs(placar[chave] - esperado) < 1, (
+                f"placar {chave}={placar[chave]} != {esperado}: a regra do app mudou — "
+                "revise as descrições em erp/crm.py (_PLACAR)")
+
+    # Planos: EXCLUIDO fora por padrão; com eles, todos os planos e itens.
+    todos = crm_planos_acao(incluir_excluidos=True, limite=500)
+    n_planos = _escalar("SELECT COUNT(*) FROM crm_planos_acao")
+    if n_planos <= 500:
+        assert len(todos) == n_planos, (len(todos), n_planos)
+        n_itens = _escalar("SELECT COUNT(*) FROM crm_planos_acao_itens")
+        assert sum(p["itens_total"] for p in todos) == n_itens, "itens dos planos"
+    ativos = crm_planos_acao(limite=500)
+    assert all(p["status"] != "EXCLUIDO" for p in ativos), "plano EXCLUIDO no padrão"
+
+    print(f"   motivo: {len(motivos)} motivos, {total_acoes} ações casam com crm_acoes; "
+          f"funil: {n_vend} cards (vendedor), etapas na ordem do quadro, último movimento "
+          f"= etapa atual; {n_mov} movimentos")
+    print(f"   painel {data_p}: {n_cob} cobranças, placar confere "
+          f"({len([c for c in conferencias if c in placar])} KPIs); planos: "
+          f"{len(ativos)} ativo(s) de {n_planos}")
 
 
 if __name__ == "__main__":
