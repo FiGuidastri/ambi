@@ -1890,6 +1890,437 @@ def propack_resumo_producao(
     return {"total": len(linhas), "agrupado_por": agrupar_por, "resumo": _serializar(linhas)}
 
 
+# --- RC Genética (filial 66_1) -----------------------------------------------
+# Pecuária do grupo, na mesma gold do ERP; escopo de filial como as propack_*
+# (erp.FILIAL_RC_GENETICA, nunca input do modelo). Pedidos com a situação pelas
+# notas (erp/rc_genetica.py: o ERP não baixa os pedidos da RC); faturamento
+# pelas consultas do repositório. Sem custo na RC: os campos de margem e
+# comissão (todos nulos ou zero) saem da resposta.
+_AVISO_ESCOPO_RC = (
+    "Escopo: TODA a filial RC Genética (66_1) — pecuária: gado bovino em "
+    "CABEÇAS, esterco em kg e leite a granel em litros (só para a Vera Food, no "
+    "interno). Nada aqui entra nas tools sem prefixo (escopo BAG). Sem custo no "
+    "ERP: não há margem — não estime. Custos fixos da RC: despesas_resumo com "
+    "filial='66_1'; funcionários: quadro_pessoal."
+)
+
+_AVISO_SO_TERCEIROS_RC = (
+    "Só vendas a TERCEIROS. As vendas à Vera Food (empresa do grupo: leite "
+    "desde abr/2026 e o lote de 249 cabeças de dez/2023, R$ 3,4 mi) estão em "
+    "clientes='grupo'; o total é clientes='todos'."
+)
+
+_SEM_CUSTO_RC = {
+    "vlr_total_cpv", "vlr_total_margem", "vlr_total_margem_liquida",
+    "custo_operacional", "vlr_comissao_unit", "percentual_comissao",
+    "total_cpv", "total_margem", "total_margem_liquida", "total_comissao",
+    "pct_margem", "pct_margem_liquida", "faturado_sem_margem",
+}
+
+
+def _sem_custo_rc(linhas: list[dict]) -> list[dict]:
+    """Tira das linhas os campos de custo/margem/comissão, vazios na RC."""
+    return [{k: v for k, v in linha.items() if k not in _SEM_CUSTO_RC} for linha in linhas]
+
+
+@mcp.tool()
+@auditar
+def rcgenetica_pedidos(
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    situacao: Optional[Literal["faturado", "parcial", "sem_nota"]] = None,
+    sk_cliente: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    sk_pedido: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """RC Genética (filial 66_1, pecuária): pedidos linha a linha, mais recentes primeiro.
+
+    Período por data de emissão (datas ISO; sem datas = histórico inteiro,
+    desde jul/2021 — são ~120 linhas). ATENÇÃO: o ERP NÃO baixa os pedidos da
+    RC (ficam PENDENTE com qtd faturada 0 mesmo depois de faturados), então a
+    `situacao` vem das NOTAS do pedido: 'faturado' (notas cobrem o pedido),
+    'parcial' ou 'sem_nota'. 'sem_nota' não quer dizer pedido em aberto: há
+    pedidos antigos sem nota que podem ter sido cancelados sem baixa — diga
+    isso ao citar. Cada linha traz `qtd_pedido` (cabeças no gado), valor,
+    `qtd_faturada_nf`/`vlr_faturado_nf`/`notas`/`ultima_nota` e
+    `vlr_sem_nota`. `sk_cliente`/`sk_produto` filtram (resolva com
+    buscar_cliente/buscar_produto); `sk_pedido` traz um pedido; as notas dele
+    em rcgenetica_faturamento_detalhe com o mesmo `sk_pedido`. `offset`
+    pagina. Sem margem (o ERP não tem custo da RC).
+    """
+    linhas, no_filtro = erp.rc_pedidos(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        situacao=situacao,
+        sk_cliente=sk_cliente,
+        sk_produto=sk_produto,
+        sk_pedido=sk_pedido,
+        limite=_capar(limite),
+        offset=max(0, offset),
+    )
+    return {
+        "pedidos_no_filtro": no_filtro,
+        "offset": max(0, offset),
+        "total": len(linhas),
+        "proximo_offset": _proximo_offset(max(0, offset), len(linhas), no_filtro),
+        "escopo": _AVISO_ESCOPO_RC,
+        "pedidos": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def rcgenetica_resumo_pedidos(
+    data_inicio: Optional[date] = None,
+    data_fim: Optional[date] = None,
+    agrupar_por: Literal[
+        "ano", "mes", "cliente", "produto", "linha", "uf", "situacao",
+    ] = "ano",
+    situacao: Optional[Literal["faturado", "parcial", "sem_nota"]] = None,
+    sk_cliente: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """RC Genética (filial 66_1, pecuária): pedidos agregados, com o já faturado pelas notas.
+
+    Período por data de emissão (datas ISO; sem datas = histórico inteiro).
+    O ERP não baixa os pedidos da RC: a situação e o faturado vêm das NOTAS
+    de cada pedido (ver rcgenetica_pedidos). `agrupar_por`: ano, mes,
+    cliente, produto, linha (GADO, BOVI, ESTE...), uf ou situacao. Por grupo:
+    `pedidos` (distintos), `linhas`, `qtd_pedida`, `total_pedido`,
+    `qtd_faturada_nf`, `total_faturado_nf` (R$ das notas), `total_sem_nota`
+    (parte do pedido sem nota), `linhas_sem_nota` e `pct_faturado` (FRAÇÃO do
+    valor pedido que já tem nota). `totais` = o filtro inteiro. Quantidades
+    misturam cabeças, kg e litros: só são volume agrupando por produto. Sem
+    margem. Para o faturamento em si (inclusive notas sem pedido na base),
+    use rcgenetica_resumo_faturamento.
+    """
+    linhas, totais = erp.rc_resumo_pedidos(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        agrupar_por=agrupar_por,
+        situacao=situacao,
+        sk_cliente=sk_cliente,
+        sk_produto=sk_produto,
+        limite=_capar(limite),
+    )
+    return {
+        "agrupado_por": agrupar_por,
+        "total": len(linhas),
+        "totais": _celulas(totais),
+        "escopo": _AVISO_ESCOPO_RC,
+        "resumo": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def rcgenetica_faturamento_detalhe(
+    data_inicio: date,
+    data_fim: date,
+    sk_cliente: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    sk_pedido: Optional[int] = None,
+    clientes: Literal["terceiros", "grupo", "todos"] = "terceiros",
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """RC Genética (filial 66_1, pecuária): notas fiscais num período (datas ISO), nota a nota.
+
+    `clientes`: 'terceiros' (padrão: pecuaristas e demais clientes de fora do
+    grupo), 'grupo' (faturamento INTERNO: Vera Food — leite a granel desde
+    abr/2026 e gado) ou 'todos'. Cada nota traz `tipo_cliente`, produto,
+    `quantidade` (cabeças no gado, kg no esterco, litros no leite) e valores:
+    receita líquida é `vlr_receita_liquida` (NÃO `vlr_faturado`, que é bruto
+    − IPI). `sk_pedido` traz as notas de um pedido (`sk_pedido_origem`);
+    filtros por cliente/produto; `offset` pagina. Sem margem.
+    """
+    linhas = erp.faturamento_detalhe(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        sk_cliente=sk_cliente,
+        sk_produto=sk_produto,
+        sk_pedido=sk_pedido,
+        limite=_capar(limite),
+        offset=max(0, offset),
+        filial=erp.FILIAL_RC_GENETICA,
+        clientes=clientes,
+    )
+    resposta: dict = {
+        "total": len(linhas),
+        "offset": max(0, offset),
+        "clientes": clientes,
+        "escopo": _AVISO_ESCOPO_RC,
+    }
+    if clientes == "terceiros":
+        resposta["aviso"] = _AVISO_SO_TERCEIROS_RC
+    resposta["faturamentos"] = _serializar(_sem_custo_rc(linhas))
+    return resposta
+
+
+@mcp.tool()
+@auditar
+def rcgenetica_resumo_faturamento(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: Literal[
+        "produto", "linha", "cliente", "uf", "mes", "tipo_cliente",
+    ] = "produto",
+    sk_cliente: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    clientes: Literal["terceiros", "grupo", "todos"] = "terceiros",
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """RC Genética (filial 66_1, pecuária): faturamento agregado num período (datas ISO).
+
+    Use para "quanto a RC faturou/vendeu de gado". `clientes`: 'terceiros'
+    (padrão), 'grupo' (INTERNO: Vera Food — leite desde abr/2026 e o lote de
+    gado de dez/2023) ou 'todos'; agrupar_por='tipo_cliente' separa os dois.
+    `agrupar_por`: produto, linha (GADO, BOVI, ESTE, LEIT...), cliente, uf, mes
+    ou tipo_cliente. Por grupo: `qtd_notas`, `quantidade`, `total_faturado`
+    (bruto − IPI), `total_bruto`, `total_receita_liquida`, tributos e frete.
+    `quantidade` mistura cabeças, kg e litros: só é volume (ex.: cabeças de
+    gado) agrupando por produto. Sem margem (o ERP não tem custo da RC).
+    """
+    linhas = erp.resumo_faturamento(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        agrupar_por=agrupar_por,
+        sk_cliente=sk_cliente,
+        sk_produto=sk_produto,
+        limite=_capar(limite),
+        filial=erp.FILIAL_RC_GENETICA,
+        clientes=clientes,
+    )
+    resposta: dict = {
+        "total": len(linhas),
+        "agrupado_por": agrupar_por,
+        "clientes": clientes,
+        "escopo": _AVISO_ESCOPO_RC,
+    }
+    if clientes == "terceiros":
+        resposta["aviso"] = _AVISO_SO_TERCEIROS_RC
+    resposta["resumo"] = _serializar(_sem_custo_rc(linhas))
+    return resposta
+
+
+# --- PROSPER (filial 62_1) ---------------------------------------------------
+# Fatura o laticínio Nata do Campo e vendeu leite fluido a granel a laticínios
+# em 2025 — o granel o coletor do NDC exclui (`NOT LIKE '%GRANEL%'`), e por ser
+# OUTROS some no escopo BAG: só aparece aqui. Escopo de filial como as
+# propack_* (erp.FILIAL_PROSPER, nunca input do modelo), consultas do
+# repositório; a regra de margem do escopo de filial (`_margem`) anula a margem
+# onde não há CPV (granel, vendas avulsas).
+_AVISO_ESCOPO_PROSPER = (
+    "Escopo: TODA a filial PROSPER (62_1): o laticínio Nata do Campo (leite "
+    "pasteurizado, iogurte, queijo; desde ago/2025), o LEITE FLUIDO A GRANEL "
+    "vendido a laticínios (fev–out/2025: Laticínios Tirolez e Promissão, em "
+    "litros) e vendas avulsas (gado, esterco, telhas, equipamentos). O "
+    "laticínio é o MESMO das tools ndc_* (outra fonte dos mesmos pedidos e "
+    "notas): nunca some as duas famílias. O leite a granel SÓ aparece aqui (o "
+    "NDC o exclui). Nada daqui entra nas tools sem prefixo (BAG). Margem só "
+    "onde o ERP tem custo (CPV, parte do laticínio): granel e avulsas vêm com "
+    "margem NULA — não estime. Quantidade mistura litros, kg, cabeças e "
+    "unidades: só é volume agrupando por produto."
+)
+
+_AVISO_SO_TERCEIROS_PROSPER = (
+    "Só vendas a TERCEIROS. As vendas ao grupo (AMBBAG) são irrisórias (~R$ 2 "
+    "mil) e estão em clientes='grupo'; o total é clientes='todos'."
+)
+
+
+@mcp.tool()
+@auditar
+def prosper_pedidos(
+    data_inicio: date,
+    data_fim: date,
+    apenas_pendentes: bool = False,
+    sk_cliente: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    sk_pedido: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """PROSPER (filial 62_1): pedidos emitidos num período (datas ISO), linha a linha.
+
+    Use para pedidos da PROSPER: laticínio Nata do Campo (desde ago/2025, com
+    o histórico de atendidos) e vendas avulsas (gado, telhas, esterco). A
+    ndc_pedidos lê os mesmos pedidos de outra fonte, com outro recorte: não
+    some nem confronte linha a linha. O LEITE A GRANEL NÃO tem pedido na base
+    (as notas apontam para pedidos que o ETL não traz): para Tirolez/Promissão
+    use prosper_faturamento_detalhe. Os pedidos de gado de 2024 (ATENDIDOS,
+    R$ 5,8 mi) não têm nota na base. `apenas_pendentes=True` traz só status
+    PENDENTE. `sk_cliente`/`sk_produto` filtram (resolva antes com
+    buscar_cliente/buscar_produto); `sk_pedido` traz um pedido. `offset`
+    pagina. Para totais use prosper_resumo_pedidos.
+    Campos e unidades iguais aos de pedidos_periodo: `qtd_faturada`,
+    `qtd_pendente`, `pct_atendimento` (FRAÇÃO), margens sobre a qtd PEDIDA,
+    `percentual_icms` em ponto percentual. Margem NULA onde não há custo.
+    """
+    linhas = erp.pedidos_periodo(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        apenas_pendentes=apenas_pendentes,
+        sk_cliente=sk_cliente,
+        sk_produto=sk_produto,
+        sk_pedido=sk_pedido,
+        limite=_capar(limite),
+        offset=max(0, offset),
+        filial=erp.FILIAL_PROSPER,
+    )
+    return {
+        "total": len(linhas),
+        "offset": max(0, offset),
+        "escopo": _AVISO_ESCOPO_PROSPER,
+        "pedidos": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def prosper_resumo_pedidos(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: Literal[
+        "produto", "linha", "negocio", "cliente", "vendedor", "status", "uf", "mes",
+    ] = "produto",
+    sk_cliente: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """PROSPER (filial 62_1): pedidos agregados num período (datas ISO).
+
+    Use para carteira, pendências e evolução de pedidos da PROSPER (laticínio
+    Nata do Campo e vendas avulsas). Não some com ndc_resumo_pedidos: são os
+    mesmos pedidos vistos por outra fonte. O leite a granel não tem pedido na
+    base — para ele use prosper_resumo_faturamento.
+    `agrupar_por`: produto, linha (LEIT, IOGU, QUEI...), negocio, cliente,
+    vendedor, status, uf ou mes. Devolve por grupo: qtd de linhas, qtd total,
+    valor do pedido, valor pendente, margens (sobre a qtd PEDIDA), CPV e
+    comissão. `pct_atendimento` = qtd faturada ÷ qtd pedida (FRAÇÃO).
+    Percentuais PONDERADOS em FRAÇÃO — recalcule a partir dos totais, nunca
+    faça média. Margem só nas linhas com custo (CPV); grupos sem custo vêm com
+    margem NULA. `qtd_total` só é volume agrupando por produto.
+    """
+    linhas = erp.resumo_pedidos(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        agrupar_por=agrupar_por,
+        sk_cliente=sk_cliente,
+        sk_produto=sk_produto,
+        limite=_capar(limite),
+        filial=erp.FILIAL_PROSPER,
+    )
+    return {
+        "total": len(linhas),
+        "agrupado_por": agrupar_por,
+        "escopo": _AVISO_ESCOPO_PROSPER,
+        "resumo": _serializar(linhas),
+    }
+
+
+@mcp.tool()
+@auditar
+def prosper_faturamento_detalhe(
+    data_inicio: date,
+    data_fim: date,
+    sk_cliente: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    sk_pedido: Optional[int] = None,
+    clientes: Literal["terceiros", "grupo", "todos"] = "terceiros",
+    limite: int = LIMITE_TOOL,
+    offset: int = 0,
+) -> dict:
+    """PROSPER (filial 62_1): notas fiscais num período (datas ISO), nota a nota.
+
+    Use para as notas da PROSPER, inclusive o LEITE FLUIDO A GRANEL DE USO
+    INDUSTRIAL vendido à Laticínios Tirolez e à Promissão Alimentos de fev a
+    out/2025 (litros; não está nas ndc_*). Resolva cliente/produto com
+    buscar_cliente/buscar_produto ('TIROLEZ', 'GRANEL'). O laticínio Nata do
+    Campo (desde ago/2025) são as mesmas notas da ndc_faturamento_detalhe:
+    não some. `clientes`: 'terceiros' (padrão), 'grupo' (INTERNO, irrisório)
+    ou 'todos'. `sk_pedido` traz as notas de um pedido. `offset` pagina.
+    Campos iguais aos de faturamento_detalhe: receita líquida é
+    `vlr_receita_liquida` (NÃO `vlr_faturado`, que é bruto − IPI); margem do
+    pedido de origem proporcional à quantidade — só nas notas com custo
+    (CPV); granel e vendas avulsas vêm com margem NULA.
+    """
+    linhas = erp.faturamento_detalhe(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        sk_cliente=sk_cliente,
+        sk_produto=sk_produto,
+        sk_pedido=sk_pedido,
+        limite=_capar(limite),
+        offset=max(0, offset),
+        filial=erp.FILIAL_PROSPER,
+        clientes=clientes,
+    )
+    resposta: dict = {
+        "total": len(linhas),
+        "offset": max(0, offset),
+        "clientes": clientes,
+        "escopo": _AVISO_ESCOPO_PROSPER,
+    }
+    if clientes == "terceiros":
+        resposta["aviso"] = _AVISO_SO_TERCEIROS_PROSPER
+    resposta["faturamentos"] = _serializar(linhas)
+    return resposta
+
+
+@mcp.tool()
+@auditar
+def prosper_resumo_faturamento(
+    data_inicio: date,
+    data_fim: date,
+    agrupar_por: Literal[
+        "produto", "linha", "negocio", "cliente", "vendedor", "uf", "mes",
+        "tipo_cliente",
+    ] = "produto",
+    sk_cliente: Optional[int] = None,
+    sk_produto: Optional[int] = None,
+    clientes: Literal["terceiros", "grupo", "todos"] = "terceiros",
+    limite: int = LIMITE_TOOL,
+) -> dict:
+    """PROSPER (filial 62_1): faturamento agregado num período (datas ISO).
+
+    Use para "quanto a PROSPER faturou", "quanto vendeu de leite a granel",
+    "quanto a Tirolez comprou" (granel, fev–jul/2025; a Promissão, mar–out).
+    O leite a granel só aparece aqui; o laticínio Nata do Campo são as mesmas
+    notas do ndc_resumo_faturamento: não some as duas famílias.
+    `agrupar_por`: produto, linha, negocio, cliente, vendedor, uf, mes ou
+    tipo_cliente. Por grupo: `qtd_notas`, `quantidade`, `total_faturado`
+    (bruto − IPI), `total_receita_liquida`, tributos, frete e margem do
+    faturado (`pct_margem*` PONDERADOS em FRAÇÃO, só sobre as notas com custo;
+    `faturado_sem_margem` = R$ sem custo — o granel inteiro). `quantidade`
+    mistura litros, kg e unidades: só é volume (ex.: litros de granel)
+    agrupando por produto. `clientes`: 'terceiros' (padrão), 'grupo' ou 'todos'.
+    """
+    linhas = erp.resumo_faturamento(
+        data_inicio=data_inicio,
+        data_fim=data_fim,
+        agrupar_por=agrupar_por,
+        sk_cliente=sk_cliente,
+        sk_produto=sk_produto,
+        limite=_capar(limite),
+        filial=erp.FILIAL_PROSPER,
+        clientes=clientes,
+    )
+    resposta: dict = {
+        "total": len(linhas),
+        "agrupado_por": agrupar_por,
+        "clientes": clientes,
+        "escopo": _AVISO_ESCOPO_PROSPER,
+    }
+    if clientes == "terceiros":
+        resposta["aviso"] = _AVISO_SO_TERCEIROS_PROSPER
+    resposta["resumo"] = _serializar(linhas)
+    return resposta
+
+
 # --- Compras (grupo todo; o filtro BAG não se aplica) -------------------------
 # Fatos de compras da gold (ETL de7050f). `filial` aqui é FILTRO vindo do
 # modelo (validado em erp.repositorio._validar_filial) — essas tabelas não têm

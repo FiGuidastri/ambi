@@ -94,6 +94,19 @@ LIMITE_PADRAO = 200
 # nunca input do modelo — as tools propack_* a passam fixa em `filial`.
 FILIAL_PROPACK = "63_1"
 
+# sk_filial da RC Genética (pecuária, COD_EMPRESA 66). Mesma disciplina da
+# PROPACK: as tools rcgenetica_* a passam fixa (ver erp/rc_genetica.py).
+FILIAL_RC_GENETICA = "66_1"
+
+# sk_filial da PROSPER (COD_EMPRESA 62): fatura o laticínio Nata do Campo e
+# vendeu leite fluido a granel a laticínios em 2025 (que o NDC exclui). Mesma
+# disciplina: as tools prosper_* a passam fixa.
+FILIAL_PROSPER = "62_1"
+
+# Fim de período inclusivo do dia inteiro, para colunas DATETIME com hora
+# (ver _aplicar_periodo). Uso: f"f.coluna {ATE_FIM_DO_DIA}" + param data_fim.
+ATE_FIM_DO_DIA = "< DATE_ADD(%s, INTERVAL 1 DAY)"
+
 JOIN_PRODUTO = "LEFT JOIN dim_produtos p ON p.sk_produto = f.sk_produto"
 
 # Nome da filial nas fatos sem escopo de negócio (compras, despesas). Atenção:
@@ -116,7 +129,8 @@ def _validar_filial(filial: str) -> str:
     if not _RE_SK_FILIAL.match(valor):
         raise ValueError(
             f"filial inválida: {filial!r}. Use o sk_filial 'EMPRESA_FILIAL', "
-            "ex.: '60_1' (CAFELANDIA), '60_2' (CLI), '63_1' (PROPACK), '69_1' (GW)."
+            "ex.: '60_1' (CAFELANDIA), '60_2' (CLI), '63_1' (PROPACK), '69_1' (GW), "
+            "'66_1' (RC GENETICA), '62_1' (PROSPER)."
         )
     return valor
 
@@ -238,12 +252,19 @@ def _aplicar_periodo(
     clausulas: list[str],
     params: list[Any],
 ) -> None:
-    """Acrescenta filtro de período (>=, <=) às cláusulas WHERE, se informado."""
+    """Acrescenta filtro de período às cláusulas WHERE, se informado.
+
+    O fim é o dia inteiro (`< data_fim + 1 dia`), não `<= data_fim`: a
+    data_emissao dos pedidos e a data_inclusao das cotações têm HORA, e
+    `<= '2026-12-15'` perdia tudo do último dia depois da meia-noite (até
+    17/12/2026, "pedidos de 15/12" voltava vazio). Nas colunas sem hora
+    (faturamento, OPs) o resultado é o mesmo de antes.
+    """
     if data_inicio is not None:
         clausulas.append(f"f.{coluna_data} >= %s")
         params.append(data_inicio)
     if data_fim is not None:
-        clausulas.append(f"f.{coluna_data} <= %s")
+        clausulas.append(f"f.{coluna_data} {ATE_FIM_DO_DIA}")
         params.append(data_fim)
 
 
@@ -783,7 +804,7 @@ def resumo_faturamento(
     if join_grupo:
         joins.append(join_grupo)
 
-    clausulas = ["f.data_faturamento >= %s", "f.data_faturamento <= %s"]
+    clausulas = ["f.data_faturamento >= %s", f"f.data_faturamento {ATE_FIM_DO_DIA}"]
     params: list[Any] = [data_inicio, data_fim]
 
     if sk_cliente is not None:
@@ -979,7 +1000,7 @@ def resumo_pedidos(
     if join_grupo:
         joins.append(join_grupo)
 
-    clausulas = ["f.data_emissao >= %s", "f.data_emissao <= %s"]
+    clausulas = ["f.data_emissao >= %s", f"f.data_emissao {ATE_FIM_DO_DIA}"]
     params: list[Any] = [data_inicio, data_fim]
 
     if sk_cliente is not None:
@@ -1097,7 +1118,7 @@ def resumo_cotacoes(
     if join_grupo:
         joins.append(join_grupo)
 
-    clausulas = ["f.data_inclusao >= %s", "f.data_inclusao <= %s"]
+    clausulas = ["f.data_inclusao >= %s", f"f.data_inclusao {ATE_FIM_DO_DIA}"]
     params: list[Any] = [data_inicio, data_fim]
 
     if sk_cliente is not None:
@@ -1155,7 +1176,7 @@ def amostras_faturadas(
     resultado para o modelo distinguir. Filtros opcionais por cliente/vendedor/
     produto.
     """
-    clausulas = ["f.data_amostra >= %s", "f.data_amostra <= %s"]
+    clausulas = ["f.data_amostra >= %s", f"f.data_amostra {ATE_FIM_DO_DIA}"]
     params: list[Any] = [data_inicio, data_fim]
 
     if sk_cliente is not None:
@@ -1213,7 +1234,7 @@ def amostras_pedidos(
     warehouse atual esta fato só contém negocio='OUTROS'. Filtros opcionais por
     cliente/vendedor/produto.
     """
-    clausulas = ["f.data_emissao >= %s", "f.data_emissao <= %s"]
+    clausulas = ["f.data_emissao >= %s", f"f.data_emissao {ATE_FIM_DO_DIA}"]
     params: list[Any] = [data_inicio, data_fim]
 
     if sk_cliente is not None:

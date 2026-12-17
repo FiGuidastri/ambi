@@ -3,6 +3,8 @@
 from .conexao import obter_cursor, testar_conexao
 from .repositorio import (
     FILIAL_PROPACK,
+    FILIAL_PROSPER,
+    FILIAL_RC_GENETICA,
     amostras_faturadas,
     amostras_pedidos,
     buscar_cliente_por_nome,
@@ -25,6 +27,7 @@ from .repositorio import (
     resumo_pedidos,
     resumo_producao,
 )
+from .rc_genetica import SITUACOES as SITUACOES_RC, rc_pedidos, rc_resumo_pedidos
 from .compras import (
     compras_entradas,
     compras_prazo_pagamento,
@@ -98,6 +101,13 @@ __all__ = [
     "SEM_DEFINICAO",
     # escopo por filial (PROPACK) e ordens de produção
     "FILIAL_PROPACK",
+    # PROSPER (62_1): laticínio Nata do Campo + leite a granel; consultas do repositório
+    "FILIAL_PROSPER",
+    # RC Genética (66_1): pedidos com a situação pelas notas; faturamento pelo repositório
+    "FILIAL_RC_GENETICA",
+    "rc_pedidos",
+    "rc_resumo_pedidos",
+    "SITUACOES_RC",
     "ordens_producao",
     "resumo_producao",
     # compras (entradas, OCs pendentes, prazo) e despesas da indústria

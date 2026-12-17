@@ -9,6 +9,9 @@ from datetime import date, timedelta
 
 from erp import (
     FILIAL_PROPACK,
+    FILIAL_PROSPER,
+    FILIAL_RC_GENETICA,
+    SITUACOES_RC,
     PACOTE_PESSOAL,
     amostras_faturadas,
     amostras_pedidos,
@@ -48,6 +51,8 @@ from erp import (
     producao_ordens,
     producao_resumo,
     quadro_pessoal,
+    rc_pedidos,
+    rc_resumo_pedidos,
     resumo_cotacoes,
     resumo_faturamento,
     resumo_pedidos,
@@ -236,6 +241,9 @@ def main() -> None:
     _secao_quadro_pessoal()
     _secao_niveis_e_totais()
     _secao_crm_bag()
+    _secao_rc_genetica()
+    _secao_prosper()
+    _secao_fim_do_dia()
 
     print("\nSmoke test concluído com sucesso.")
 
@@ -1283,6 +1291,207 @@ def _secao_crm_bag() -> None:
     print(f"   painel {data_p}: {n_cob} cobranças, placar confere "
           f"({len([c for c in conferencias if c in placar])} KPIs); planos: "
           f"{len(ativos)} ativo(s) de {n_planos}")
+
+
+def _secao_rc_genetica() -> None:
+    """41. RC Genética (filial 66_1): pedidos com a situação pelas notas (16/12/2026)."""
+    print("\n41. RC Genética (filial 66_1):")
+    f = FILIAL_RC_GENETICA
+    notas_rc = (
+        "SELECT sk_pedido_origem, sk_produto, vlr_faturado, vlr_total_cpv "
+        "FROM fato_faturamento WHERE sk_filial = %s UNION ALL "
+        "SELECT sk_pedido_origem, sk_produto, vlr_faturado, vlr_total_cpv "
+        "FROM fato_faturamento_interno WHERE sk_filial = %s")
+
+    # Premissas do vínculo: item de pedido único por (pedido, produto) — senão
+    # as notas contariam em dobro — e quantidade pedida > 0 (fração sem nota).
+    dup = _escalar(
+        "SELECT COUNT(*) FROM (SELECT sk_pedido, sk_produto FROM fato_pedidos "
+        "WHERE sk_filial = %s GROUP BY 1, 2 HAVING COUNT(*) > 1) d", (f,))
+    assert dup == 0, f"{dup} itens repetidos (pedido, produto) na RC: revise erp/rc_genetica.py"
+    sem_qtd = _escalar(
+        "SELECT COUNT(*) FROM fato_pedidos WHERE sk_filial = %s "
+        "AND NOT COALESCE(qtd_pedido, 0) > 0", (f,))
+    assert sem_qtd == 0, f"{sem_qtd} linhas da RC sem quantidade pedida"
+
+    # Premissa de "sem margem": a RC não tem custo no ERP. Se ganhar, as tools
+    # rcgenetica_* escondem uma margem que passou a existir.
+    cpv = int(_escalar(
+        "SELECT COUNT(*) FROM fato_pedidos WHERE sk_filial = %s "
+        "AND vlr_total_cpv IS NOT NULL", (f,)))
+    cpv += int(_escalar(
+        f"SELECT COUNT(*) FROM ({notas_rc}) t WHERE vlr_total_cpv IS NOT NULL", (f, f)))
+    assert cpv == 0, f"{cpv} linhas da RC com CPV: avalie expor margem nas rcgenetica_*"
+
+    # Pedidos: contagem e valor = SQL; as situações somam o total.
+    n_sql = int(_escalar("SELECT COUNT(*) FROM fato_pedidos WHERE sk_filial = %s", (f,)))
+    v_sql = float(_escalar(
+        "SELECT COALESCE(SUM(vlr_total_pedido), 0) FROM fato_pedidos WHERE sk_filial = %s",
+        (f,)))
+    linhas, no_filtro = rc_pedidos(limite=500)
+    assert no_filtro == n_sql, f"rc_pedidos: {no_filtro} x SQL {n_sql}"
+    if n_sql <= 500:
+        assert len(linhas) == n_sql
+        assert abs(_soma(linhas, "vlr_total_pedido") - v_sql) < 1, "valor dos pedidos RC"
+    por_sit, totais = rc_resumo_pedidos(agrupar_por="situacao")
+    assert {r["grupo"] for r in por_sit} <= set(SITUACOES_RC), por_sit
+    assert sum(int(r["linhas"]) for r in por_sit) == n_sql == int(totais["linhas"])
+    for campo in ("total_pedido", "total_faturado_nf", "total_sem_nota"):
+        assert abs(_soma(por_sit, campo) - float(totais[campo])) < 1, f"totais.{campo}"
+    assert abs(float(totais["total_pedido"]) - v_sql) < 1, "totais.total_pedido x SQL"
+    for sit in SITUACOES_RC:
+        _, n_sit = rc_pedidos(situacao=sit, limite=1)
+        grupo = next((int(r["linhas"]) for r in por_sit if r["grupo"] == sit), 0)
+        assert n_sit == grupo, f"situacao={sit}: filtro {n_sit} x resumo {grupo}"
+
+    # Faturado pelas notas = SQL direto (terceiros + interno, itens de pedido da RC).
+    fat_sql = float(_escalar(
+        f"SELECT COALESCE(SUM(t.vlr_faturado), 0) FROM ({notas_rc}) t "
+        "JOIN fato_pedidos p ON p.sk_pedido = t.sk_pedido_origem "
+        "AND p.sk_produto = t.sk_produto AND p.sk_filial = %s", (f, f, f)))
+    assert abs(float(totais["total_faturado_nf"]) - fat_sql) < 1, (
+        f"faturado pelas notas {totais['total_faturado_nf']} x SQL {fat_sql}")
+
+    # Faturamento pelo repositório com a filial: total = SQL e margem anulada.
+    desde, ate = date(2020, 1, 1), date.today()
+    fat = resumo_faturamento(desde, ate, agrupar_por="tipo_cliente", filial=f,
+                             clientes="todos")
+    fat_tool = _soma(fat, "total_faturado")
+    fat_todos = float(_escalar(
+        "SELECT COALESCE(SUM(vlr_faturado), 0) FROM ("
+        "SELECT vlr_faturado FROM fato_faturamento WHERE sk_filial = %s "
+        "AND data_faturamento BETWEEN %s AND %s UNION ALL "
+        "SELECT vlr_faturado FROM fato_faturamento_interno WHERE sk_filial = %s "
+        "AND data_faturamento BETWEEN %s AND %s) t", (f, desde, ate, f, desde, ate)))
+    assert abs(fat_tool - fat_todos) < 1, f"faturamento RC: tool={fat_tool} sql={fat_todos}"
+    assert all(r["total_margem"] is None for r in fat), "margem na RC sem CPV"
+
+    # Informativo: o ERP segue sem baixar os pedidos faturados da RC?
+    sem_baixa = _escalar(
+        "SELECT COUNT(*) FROM fato_pedidos p JOIN (SELECT DISTINCT sk_pedido_origem, "
+        f"sk_produto FROM ({notas_rc}) t) n ON n.sk_pedido_origem = p.sk_pedido "
+        "AND n.sk_produto = p.sk_produto WHERE p.sk_filial = %s "
+        "AND COALESCE(p.qtd_faturada, 0) = 0", (f, f, f))
+    print(f"   {n_sql} linhas de pedido = SQL; situações "
+          f"{[(r['grupo'], int(r['linhas'])) for r in por_sit]} somam o total; "
+          f"faturado pelas notas R$ {fat_sql:,.0f} = SQL")
+    print(f"   faturamento terceiros + interno R$ {fat_tool:,.0f} = SQL, sem margem; "
+          f"{sem_baixa} linhas com nota e qtd_faturada 0 no ERP (por isso a situação vem das notas)")
+
+
+def _secao_prosper() -> None:
+    """42. PROSPER (filial 62_1): laticínio Nata do Campo + leite a granel (17/12/2026)."""
+    print("\n42. PROSPER (filial 62_1):")
+    f = FILIAL_PROSPER
+    desde, ate = date(2020, 1, 1), date.today()
+
+    # Pedidos: a filial inteira (não só o BAG), linhas e valor = SQL.
+    por_status = resumo_pedidos(desde, ate, agrupar_por="status", filial=f, limite=500)
+    n_sql = int(_escalar(
+        "SELECT COUNT(*) FROM fato_pedidos WHERE sk_filial = %s AND data_emissao >= %s "
+        "AND data_emissao < DATE_ADD(%s, INTERVAL 1 DAY)", (f, desde, ate)))
+    v_sql = float(_escalar(
+        "SELECT COALESCE(SUM(vlr_total_pedido), 0) FROM fato_pedidos WHERE sk_filial = %s "
+        "AND data_emissao >= %s AND data_emissao < DATE_ADD(%s, INTERVAL 1 DAY)",
+        (f, desde, ate)))
+    n_tool = sum(int(r["qtd_linhas"]) for r in por_status)
+    assert n_tool == n_sql, f"pedidos PROSPER: tool={n_tool} sql={n_sql}"
+    assert abs(_soma(por_status, "total_pedido") - v_sql) < 1, "valor dos pedidos PROSPER"
+
+    # Faturamento terceiros + interno = SQL.
+    fat = resumo_faturamento(desde, ate, agrupar_por="tipo_cliente", filial=f, clientes="todos")
+    fat_sql = float(_escalar(
+        "SELECT COALESCE(SUM(vlr_faturado), 0) FROM ("
+        "SELECT vlr_faturado FROM fato_faturamento WHERE sk_filial = %s "
+        "AND data_faturamento BETWEEN %s AND %s UNION ALL "
+        "SELECT vlr_faturado FROM fato_faturamento_interno WHERE sk_filial = %s "
+        "AND data_faturamento BETWEEN %s AND %s) t", (f, desde, ate, f, desde, ate)))
+    assert abs(_soma(fat, "total_faturado") - fat_sql) < 1, (
+        f"faturamento PROSPER: tool={_soma(fat, 'total_faturado')} sql={fat_sql}")
+
+    # Leite a granel: total por cliente = SQL e sem margem (não há CPV).
+    with obter_cursor() as cur:
+        cur.execute("SELECT sk_produto FROM dim_produtos WHERE descricao LIKE %s",
+                    ("LEITE FLUIDO A GRANEL%",))
+        granel = [int(r["sk_produto"]) for r in cur.fetchall()]
+    assert len(granel) == 1, f"produto do leite a granel: {granel} (as docstrings citam um só)"
+    por_cliente = resumo_faturamento(desde, ate, agrupar_por="cliente", filial=f,
+                                     sk_produto=granel[0], limite=500)
+    g_sql = float(_escalar(
+        "SELECT COALESCE(SUM(vlr_faturado), 0) FROM fato_faturamento "
+        "WHERE sk_filial = %s AND sk_produto = %s", (f, granel[0])))
+    assert abs(_soma(por_cliente, "total_faturado") - g_sql) < 1, "granel PROSPER x SQL"
+    assert all(r["total_margem"] is None for r in por_cliente), "margem no granel sem CPV"
+
+    # Premissa de "o granel só aparece nas prosper_*": o coletor do NDC o exclui.
+    n_ndc = int(_escalar(
+        "SELECT COUNT(*) FROM dw_amb.gold_faturamento_ndc_venda WHERE des_geral LIKE %s",
+        ("%GRANEL%",)))
+    assert n_ndc == 0, f"{n_ndc} notas de granel no NDC: revise os avisos das prosper_*"
+
+    # Escopo de filial: margem só onde há CPV.
+    por_produto = resumo_faturamento(desde, ate, agrupar_por="produto", filial=f, limite=500)
+    for r in por_produto:
+        if r["total_cpv"] is None:
+            assert r["total_margem"] is None, f"{r['grupo']} sem CPV com margem {r['total_margem']}"
+
+    # Informativo: o laticínio da 62_1 bate com o NDC (último mês fechado)?
+    fim_mes = date.today().replace(day=1) - timedelta(days=1)
+    ini_mes = fim_mes.replace(day=1)
+    lat_erp = float(_escalar(
+        "SELECT COALESCE(SUM(f.vlr_faturado), 0) FROM fato_faturamento f "
+        "JOIN dim_produtos p ON p.sk_produto = f.sk_produto WHERE f.sk_filial = %s "
+        "AND f.data_faturamento BETWEEN %s AND %s AND f.sk_produto <> %s "
+        "AND (p.descricao LIKE 'LEITE%%' OR p.descricao LIKE 'IOGURTE%%' "
+        "OR p.descricao LIKE 'QUEIJO%%')", (f, ini_mes, fim_mes, granel[0])))
+    lat_ndc = float(_escalar(
+        "SELECT COALESCE(SUM(valor_total), 0) FROM dw_amb.gold_faturamento_ndc_venda "
+        "WHERE cod_empresa = 62 AND ano = %s AND mes = %s", (ini_mes.year, ini_mes.month)))
+    print(f"   pedidos: {n_tool} linhas, R$ {v_sql:,.0f} = SQL "
+          f"{[(r['grupo'], int(r['qtd_linhas'])) for r in por_status]}")
+    print(f"   faturamento terceiros + interno R$ {fat_sql:,.0f} = SQL; margem só com CPV ok")
+    print(f"   leite a granel (sk {granel[0]}) R$ {g_sql:,.0f} = SQL, sem margem, fora do NDC: "
+          f"{[(r['grupo'], round(float(r['total_faturado']))) for r in por_cliente]}")
+    print(f"   laticínio {ini_mes:%m/%Y}: gold R$ {lat_erp:,.0f} x NDC R$ {lat_ndc:,.0f} "
+          "(informativo: o coletor do NDC roda de 4 em 4 h)")
+
+
+def _secao_fim_do_dia() -> None:
+    """43. O fim do período inclui o dia inteiro nas colunas com hora (17/12/2026).
+
+    Regressão: com `<= data_fim`, pedidos e cotações do último dia depois da
+    meia-noite caíam ("pedidos de 15/12" voltava vazio).
+    """
+    print("\n43. Fim de período = o dia inteiro (colunas com hora):")
+    # Pedidos: o último dia com pedido da PROSPER (escopo de filial, sem o
+    # filtro de negócio), consultado como período de um dia só.
+    f = FILIAL_PROSPER
+    dia = _escalar(
+        "SELECT DATE(MAX(data_emissao)) FROM fato_pedidos WHERE sk_filial = %s "
+        "AND TIME(data_emissao) <> '00:00:00' AND data_emissao < CURDATE()", (f,))
+    n_sql = int(_escalar(
+        "SELECT COUNT(*) FROM fato_pedidos WHERE sk_filial = %s AND DATE(data_emissao) = %s",
+        (f, dia)))
+    n_tool = sum(int(r["qtd_linhas"])
+                 for r in resumo_pedidos(dia, dia, agrupar_por="mes", filial=f))
+    assert n_sql > 0 and n_tool == n_sql, f"pedidos de {dia}: tool={n_tool} sql={n_sql}"
+    n_det = len(pedidos_periodo(dia, dia, filial=f, limite=500))
+    assert n_det == min(n_sql, 500), f"pedidos_periodo de {dia}: {n_det} x {n_sql}"
+
+    # Cotações: o último dia com cotação no escopo de negócio.
+    filtro_neg = "AND negocio = %s" if GRUPO_NEGOCIO else ""
+    extra = (GRUPO_NEGOCIO,) if GRUPO_NEGOCIO else ()
+    dia_cot = _escalar(
+        "SELECT DATE(MAX(data_inclusao)) FROM fato_cotacoes "
+        f"WHERE data_inclusao < CURDATE() {filtro_neg}", extra)
+    c_sql = int(_escalar(
+        f"SELECT COUNT(*) FROM fato_cotacoes WHERE DATE(data_inclusao) = %s {filtro_neg}",
+        (dia_cot, *extra)))
+    c_tool = sum(int(r["qtd_cotacoes"])
+                 for r in resumo_cotacoes(dia_cot, dia_cot, agrupar_por="mes"))
+    assert c_sql > 0 and c_tool == c_sql, f"cotações de {dia_cot}: tool={c_tool} sql={c_sql}"
+    print(f"   pedidos PROSPER de {dia}: {n_tool} linhas = SQL; "
+          f"cotações de {dia_cot}: {c_tool} itens = SQL")
 
 
 if __name__ == "__main__":

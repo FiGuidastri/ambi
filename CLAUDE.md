@@ -58,14 +58,15 @@ VPS Hostgator (grupoamb.app.br)
 - [x] Conexão MySQL validada de ponta a ponta (TCP + login + leitura)
 - [x] Schema da camada gold mapeado (22 tabelas, modelo dimensional)
 - [x] Camada erp/ (repositório base) — consultas parametrizadas validadas, smoke test passando
-- [x] MCP server (48 tools: 15 ERP + 5 CRM do BAG + 6 PROPACK + 4 compras + 2 despesas + 1 quadro de pessoal + 3 FITEC + 3 OPs das fábricas de bag + 8 NDC + 1 busca semântica, porta 8011, serviço NSSM `ambi-mcp-server`, bearer obrigatório)
+- [x] MCP server (56 tools: 15 ERP + 5 CRM do BAG + 6 PROPACK + 4 RC Genética + 4 PROSPER + 4 compras + 2 despesas + 1 quadro de pessoal + 3 FITEC + 3 OPs das fábricas de bag + 8 NDC + 1 busca semântica, porta 8011, serviço NSSM `ambi-mcp-server`, bearer obrigatório)
 - [x] Acesso externo: túnel reverso SSH p/ VPS + `mcp.grupoamb.app.br` (serviço `ambi-tunel`; ver docs/acesso-externo.md)
 - [x] IP fixo da VM — não é mais necessário (túnel é outbound)
 - [x] Conector Claude Cowork vinculado e sincronizado (as 30 tools aparecem, com as 6 `propack_*` —
   conferido em 17/11/2026). As 6 de compras/despesas e o param `clientes` (04/12/2026)
   estão no serviço (conferido em 04/12); as 3 `fitec_*`, as 3 `producao_*` (04/12/2026) e a
   `quadro_pessoal` (11/12/2026) só aparecem após restart + re-sincronização; idem as 5
-  do CRM do BAG (`crm_funil*`, `crm_painel`, `crm_planos_acao`) e o `motivo` nas de ações (16/12/2026).
+  do CRM do BAG (`crm_funil*`, `crm_painel`, `crm_planos_acao`) e o `motivo` nas de ações (16/12/2026)
+  e as 4 `rcgenetica_*` (16/12/2026); idem as 4 `prosper_*` (17/12/2026).
   Tool nova/renomeada só aparece após restart do `ambi-mcp-server` **e** re-sincronizar o conector
 - [x] Pipeline de ingestão (Fase 2.1) — porta 8010, `/ingest` `/health` `/stats`,
   chunking, dedup SHA-256, embeddings bge-m3 → ChromaDB; **serviço NSSM `ambi-pipeline` Running** (auto-start)
@@ -91,10 +92,10 @@ Correspondência de chaves:
 Tabelas relevantes (entidade do projeto -> tabela real):
 | Entidade   | Tabela              | Linhas | Coluna de data (incremental) |
 |------------|---------------------|--------|------------------------------|
-| Cotações   | fato_cotacoes       | 7.242  | data_inclusao                |
-| Pedidos    | fato_pedidos        | 12.236 | data_emissao                 |
+| Cotações   | fato_cotacoes       | 7.242  | data_inclusao (com hora!)    |
+| Pedidos    | fato_pedidos        | 12.236 | data_emissao (com hora!)     |
 | Faturamento| fato_faturamento    | 14.485 | data_faturamento             |
-| Amostras   | fato_fat_amostras / fato_pedidos_amostras | 1.440 / 1.572 | data_amostra / data_emissao |
+| Amostras   | fato_fat_amostras / fato_pedidos_amostras | 1.440 / 1.572 | data_amostra / data_emissao (com hora!) |
 | Faturamento interno | fato_faturamento_interno | 20.018 | data_faturamento |
 | Compras (NF de entrada) | fato_compras_entrada | 67.362 | dat_entrada (com hora!) |
 | OCs pendentes | fato_ordens_compra (foto atual) | 495 | dat_previsao_chegada |
@@ -421,7 +422,7 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
   validada contra o dict whitelist `_GRUPOS_FATURAMENTO` (as expressões SQL são
   literais fixas, nunca input).
 - `servidor.py` — FastMCP em transport **streamable-http**. Importa o pacote
-  `erp` (+ `ndc` p/ o laticínio, + `busca` p/ a semântica) e expõe **48 tools**.
+  `erp` (+ `ndc` p/ o laticínio, + `busca` p/ a semântica) e expõe **56 tools**.
   Não fala com nenhum modelo nem usa chave Anthropic. Inventário das tools:
   - **Resolvers** (nome → sk): `buscar_cliente`, `buscar_vendedor`, `buscar_produto`.
   - **Cotações**: `cotacoes_abertas` (só abertas, por temperatura),
@@ -469,6 +470,17 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
     `propack_faturamento_detalhe`/`propack_resumo_faturamento`,
     `propack_ordens_producao`/`propack_resumo_producao`. Pegadinhas na seção
     própria abaixo.
+  - **RC Genética** (prefixo `rcgenetica_*`, 4 tools — filial 66_1, pecuária,
+    mesmo escopo de filial; `erp/rc_genetica.py`): `rcgenetica_pedidos`/
+    `rcgenetica_resumo_pedidos` (situação do pedido pelas NOTAS),
+    `rcgenetica_faturamento_detalhe`/`rcgenetica_resumo_faturamento`.
+    Pegadinhas na seção própria abaixo.
+  - **PROSPER** (prefixo `prosper_*`, 4 tools — filial 62_1, mesmo escopo
+    de filial, consultas do repositório): `prosper_pedidos`/
+    `prosper_resumo_pedidos`, `prosper_faturamento_detalhe`/
+    `prosper_resumo_faturamento`. Único lugar do leite fluido a granel (as
+    vendas à Tirolez de 2025); o laticínio é o mesmo das `ndc_*` (não
+    somar). Pegadinhas na seção própria abaixo.
   - **Nata do Campo** (prefixo `ndc_*`, 8 tools): universo SEPARADO do ERP —
     outra empresa, outros schemas, outros produtos. Ver seção própria abaixo.
   - Filtros por cliente/vendedor/produto/**segmento (de produto)** são
@@ -496,6 +508,14 @@ Três arquivos, em camadas. Entender o todo exige ler os três juntos:
     proxy do VPS — sem ele o `/mcp` responde 421 "Invalid Host header".
   - `_capar()` limita `limite` a `[1, 500]` (`LIMITE_MAX`): `limite` vem do
     modelo (input não confiável) e sem teto permitiria exfiltrar a base inteira.
+  - **Fim de período = o dia inteiro** (`ATE_FIM_DO_DIA` = `< DATE_ADD(fim,
+    INTERVAL 1 DAY)`, em `_aplicar_periodo` e nos resumos do repositório). A
+    `data_emissao` dos pedidos (e das amostras-pedido) e a `data_inclusao` das
+    cotações têm **hora**: com o `<= data_fim` de antes, o último dia de todo
+    período caía (até 17/12/2026 "pedidos de 15/12" voltava vazio; os totais
+    de pedidos e cotações subiram um pouco com a correção). Nas colunas sem
+    hora o resultado não muda. Consulta nova em coluna DATETIME: use
+    `ATE_FIM_DO_DIA`, nunca `<=`/`BETWEEN` com a data pura.
   - `@auditar` loga nome + argumentos de cada tool (rastreabilidade do piloto;
     o "quem" virá com OAuth) e **devolve o resultado já em JSON compacto**
     (desde 16/12/2026): o FastMCP serializa o dict com `indent=2`, o que
@@ -597,6 +617,67 @@ Pegadinhas (confirmadas contra os dados em 17/11/2026):
     timeout do Hostgator — use JOIN.
 - Cotações (5) e amostras (109) da PROPACK ficaram de fora de propósito
   (volume irrelevante).
+
+## RC Genética (filial 66_1) — pecuária, escopo de filial
+
+Adicionada em 16/12/2026, a pedido ("tools separadas por filial"). Gado
+bovino de genética, esterco e, desde abr/2026, leite a granel para a Vera
+Food. Mesma gold, mesmo padrão da PROPACK (`FILIAL_RC_GENETICA`, nunca input
+do modelo): todo produto da RC é OUTROS no cadastro e sumia no escopo BAG.
+Despesas e quadro de pessoal da RC já saíam pelas tools do grupo
+(`filial='66_1'`). Código: `erp/rc_genetica.py` (pedidos) + as consultas de
+faturamento do repositório com `filial`; smoke test seção 41.
+- **O ERP não baixa os pedidos da RC:** nas linhas com nota, `qtd_faturada`
+  = 0 e status PENDENTE (104 de 104 em 16/12/2026), com a nota cobrindo o
+  pedido. Por isso as `rcgenetica_*pedidos` não usam status/pendente/
+  atendimento da fato_pedidos: a `situacao` (faturado|parcial|sem_nota) e o
+  faturado vêm das notas (terceiros + interno) pelo vínculo
+  `sk_pedido_origem` + `sk_produto` (o smoke test exige o item único por
+  pedido × produto). `pct_faturado` é por VALOR. "sem_nota" não é carteira
+  aberta: 16 linhas (R$ 1,8 mi, 2024-2025) podem ser pedidos cancelados sem
+  baixa.
+- A nota da Vera Food (sk 7) vai para o interno, mas o pedido dela está na
+  fato_pedidos (lote de 249 cabeças, dez/2023, R$ 3,4 mi).
+- **Sem custo:** nenhuma linha da RC tem CPV (o smoke test falha se passar a
+  ter); as tools tiram da resposta os campos de margem/comissão.
+- Unidades: gado em cabeças, esterco em kg, leite em litros: quantidade só é
+  volume por produto. Um vendedor (VENDA DIRETA); clientes quase todos
+  pessoas físicas. 44 notas (R$ 1,7 mi) têm pedido fora da fato_pedidos.
+- **As outras filiais fora do BAG não ganharam tools, de propósito** (dados
+  de 16/12/2026; a PROSPER ganhou as suas em 17/12, seção abaixo): Empório
+  (73_1) só tem o laticínio do NDC (R$ 7 mil de notas) — coberto pelas
+  `ndc_*`; VECES (67_1) só tem mar–mai/2024 (R$ 70 mil); EMPRESA_74 (74_1), 6
+  linhas em ago/2026; 60_4 (CLI), 1 linha; PROPACK PARAGUAI (71_1), nada.
+  Cotações, amostras, OPs e compras da RC não existem na gold (as consultas
+  de OCs e de prazo do ETL só incluem as empresas 60/61/63/69 e 60/63).
+
+## PROSPER (filial 62_1) — laticínio e leite a granel, escopo de filial
+
+Adicionada em 17/12/2026, a pedido do Rubens (as vendas à Laticínios
+Tirolez). Mesmo padrão da PROPACK (`FILIAL_PROSPER`, nunca input do modelo),
+sem módulo próprio: as consultas do repositório com `filial`. Smoke test
+seção 42.
+- **O leite fluido a granel (sk 22775) só aparece aqui.** O coletor do NDC
+  (`C:\projetos\dw-amb\coletores\faturamento_ndc\coletor.py`) filtra
+  `NOT LIKE '%GRANEL%'` em faturamento e pedidos, e o produto é OUTROS (some
+  no escopo BAG). Vendido a laticínios de fev a out/2025: 276 notas, ~1,09
+  mi L, R$ 3,11 mi — Tirolez (sk 4587) R$ 1,68 mi de fev a jul, Promissão
+  R$ 1,44 mi de mar a out —, sem tributos e sem CPV (margem nula). A Tirolez
+  só existe na gold nessas notas: sem pedido, cotação, CRM ou NDC. O smoke
+  test falha se o granel aparecer no NDC. O granel da RC à Vera Food (desde
+  abr/2026) é outra coisa: sai nas `rcgenetica_*` com `clientes='grupo'`.
+- **Buracos de vínculo:** as notas do granel têm `sk_pedido_origem`, mas
+  nenhum desses pedidos está na `fato_pedidos`; e os pedidos de gado de 2024
+  (R$ 5,8 mi, ATENDIDOS) não têm nota na gold.
+- **O laticínio (LEIT/IOGU/QUEI, desde ago/2025) é o mesmo das `ndc_*`:** as
+  notas batem mês a mês com a `gold_faturamento_ndc_venda`; os pedidos não
+  (a `gold_pedidos_ndc` tem outro recorte: 4.020 linhas contra 9.563 na gold
+  em 17/12/2026). Nunca somar as duas famílias. Diferente da RC, o ERP baixa
+  os pedidos da PROSPER (ATENDIDO/PENDENTE servem).
+- Margem: parte do laticínio tem CPV (~57% das notas); `_margem` anula onde
+  não há (granel, avulsas). Avulsas: gado, telhas (2023–2024), ordenhadeira
+  (2022), Hilux à STE (mar/2026, R$ 260 mil), silagem, esterco. Interno
+  irrisório (AMBBAG, ~R$ 2 mil).
 
 ## Nata do Campo (NDC) — laticínio, universo separado do ERP
 
